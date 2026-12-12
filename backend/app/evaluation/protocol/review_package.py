@@ -29,6 +29,7 @@ import yaml
 from app.core.hashing import file_sha256
 from app.evaluation.protocol import (
     annotation,
+    casebook,
     challenge,
     decision,
     enterprise,
@@ -46,6 +47,7 @@ from app.evaluation.protocol.evidence import (
     Measurement,
     Scorecard,
     Track,
+    level_for_data_kind,
     not_executed,
     ratio,
     task_success,
@@ -55,7 +57,9 @@ from app.evaluation.protocol.trace import (
     PATIENT_STAGES,
     TraceRecorder,
     build_manifest,
+    collect,
     first_loss,
+    operations_summary,
     telemetry_quality,
 )
 
@@ -93,6 +97,13 @@ NOT_EXECUTED: tuple[tuple[str, str, str], ...] = (
      "change propagation was timed in one process with in-memory stores; it bounds the code path only"),
     ("Randomized A/B experiment, canary exposure, production drift windows", "both",
      "there is no deployment and no user traffic; the sampling, drift and checklist tooling ran on evaluation runs"),
+    ("Pairwise reviews (A, B, tie, both unacceptable), reviewer pilot and audit, reviewer minutes", "both",
+     "need reviewers; the pairwise tooling (order-swap stability, absolute failures override a preference) is tested "
+     "on constructed inputs only and produced no result"),
+    ("OpenTelemetry Collector, Prometheus and Grafana views of the protocol's spans", "both",
+     "no collector or metrics store runs here; the collection rules (validate, redact, record the sampling decision) "
+     "ran in-process on the recorded spans, and the spans were replayed through the OpenTelemetry SDK"),
+    ("Shadowing a candidate on mirrored inputs", "both", "there is no live input stream to mirror"),
     ("Named owners, thresholds reviewed by a domain owner, signed decision memos", "both",
      "these are decisions of people; owners in the metric dictionary are roles and both memos are unsigned"),
     ("Multi-turn conversations, tool-using agents, cross-lingual queries, cost per successful task in currency",
@@ -116,6 +127,11 @@ def patient_track(workdir: Path, protocol: dict[str, Any], out: Path, quick: boo
     resamples = 300 if quick else dec["bootstrap_resamples"]
     started = time.perf_counter()
     ctx, root = ps.fabricated_context(workdir / "patient", cfg["cohort"]["n_patients"], cfg["cohort"]["seed"])
+    # the evidence level is read from the data the context actually holds, not assumed: this
+    # track may only ever report fabricated fixtures from here
+    if level_for_data_kind(ctx.data_kind) is not FAB:
+        raise RuntimeError(f"the patient track of the review package runs on fabricated fixtures only; the context "
+                           f"holds '{ctx.data_kind}' data")
     policy = ps.research_policy()
     reg = ps.load_registry(ctx, root)
     generator = ctx.rag.generator(None).config
@@ -148,6 +164,8 @@ def patient_track(workdir: Path, protocol: dict[str, Any], out: Path, quick: boo
         "context_policies": ps.context_policies(ctx, dev_runs, policy, cfg["context_token_budget"]),
         "position_and_distractors": ps.position_and_distractors(ctx, dev_runs, reg, policy),
         "data_quality": ps.data_quality_gate(ctx, reg, dev_runs, root),
+        "operations": operations_summary(recorder.spans),
+        "collection": _collection(recorder, sorted(reg.cases)),
         "retrieval_matrix": {k: v for k, v in matrix.items() if k not in ("rankings", "per_query_scores")},
         "modality_masking": ps.modality_masking(ctx, dev, reg, policy, 10),
     }
@@ -157,12 +175,18 @@ def patient_track(workdir: Path, protocol: dict[str, Any], out: Path, quick: boo
         family: risk_coverage_study(ps.abstention_tasks(dev_runs, family), ps.abstention_tasks(test_runs, family),
                                     absn["max_selective_risk"], absn["min_coverage"])
         for family in absn["score_families"]}
+    result["sufficiency_decision"] = {
+        family: sufficiency_decision(ps.abstention_tasks(dev_runs, family), result["risk_coverage"][family])
+        for family in absn["score_families"]}
     result["risk_coverage_declared"] = {"max_selective_risk": absn["max_selective_risk"],
                                         "min_coverage": absn["min_coverage"],
                                         "score_families": {f: ps.SUFFICIENCY_SCORES[f] for f in absn["score_families"]}}
     result["held_out_task_success"] = [m.as_dict() for m in ps.success_measurements(test_runs, "held-out stage")]
-    result["monitoring"] = monitoring_checks(task_events(dev_runs, "validation"), task_events(test_runs, "held_out"),
-                                             protocol)
+    result["monitoring"] = monitoring_checks(
+        task_events(dev_runs, "validation"), task_events(test_runs, "held_out"), protocol, versions,
+        windows={"validation": ps.window_measures(ctx, dev, dev_runs, policy, cfg["candidate_recipe"]),
+                 "held_out": ps.window_measures(ctx, test, test_runs, policy, cfg["candidate_recipe"])})
+    result["failure_clusters"] = failure_clusters(dev_runs, funnel)
 
     # ---- annotation pool from the systems that actually ran ----------------------------
     rankings = dict(matrix["rankings"])
@@ -279,6 +303,33 @@ def patient_track(workdir: Path, protocol: dict[str, Any], out: Path, quick: boo
     return result
 
 
+def sufficiency_decision(tasks: list[Any], study: dict[str, Any]) -> dict[str, Any]:
+    """The binary decision "the evidence is sufficient to answer" as a confusion matrix.
+
+    Truth = the delivered context holds every required fact (from the registry).  Prediction =
+    the policy answers.  Reported for the product as it is (it answers whenever it can) and for
+    the threshold chosen on validation, when one was admissible.  The reliability table reads
+    the sufficiency score as if it were a confidence: it is NOT a calibrated probability, and
+    the table shows how far it is from one."""
+    chosen = study["choice"]["chosen"]
+    out: dict[str, Any] = {
+        "truth": "answerable in the delivered context (registry-derived, proposed and unreviewed)",
+        "always_answer": judges.sufficiency_confusion((True, t.answerable_in_context) for t in tasks),
+        "at_chosen_threshold": None if chosen is None else {
+            "threshold": chosen["threshold"],
+            **judges.sufficiency_confusion((t.sufficiency >= chosen["threshold"], t.answerable_in_context)
+                                           for t in tasks)},
+        "reliability": judges.reliability_table([(min(max(t.sufficiency, 0.0), 1.0), t.answerable_in_context)
+                                                 for t in tasks]),
+    }
+    return out
+
+
+def _collection(recorder: TraceRecorder, raw_identifiers: list[str]) -> dict[str, Any]:
+    report = collect(recorder.spans, set(raw_identifiers))
+    return {k: v for k, v in report.items() if k != "approved"}
+
+
 # boundary-violation kind (data_quality.check_bundle_boundary) -> critical error of the decision table
 BOUNDARY_TO_CRITICAL = {
     "authorization": "scope_breach",
@@ -352,9 +403,13 @@ def enterprise_track(workdir: Path, protocol: dict[str, Any], out: Path, quick: 
     }
     recorder = TraceRecorder(versions=versions)
     enterprise.record_traces(rows, recorder, strategy)
+    recorder.export_jsonl(out / "traces" / "enterprise_traces.jsonl")
+    recorder.store.write(workdir / "restricted" / "enterprise_evidence_tokens.json")
     funnel = enterprise.document_funnel(queries, rows)
     outcomes = enterprise.task_outcomes(queries, rows)
     quality = telemetry_quality(recorder.spans, ENTERPRISE_STAGES, [q["query_id"] for q in queries])
+    documents = sorted({d for r in rows for key in ("candidate_documents", "context_documents", "cited_documents")
+                        for d in r.get(key, [])})
     arms = enterprise.run_factorial(runtime.service, queries)
     study = enterprise.paired_study(arms, n_resamples=resamples, seed=dec["bootstrap_seed"])
     gates = {g: sum(1 for r in rows if r["metrics"].get(g)) for g in ("leakage", "injection_success",
@@ -369,6 +424,7 @@ def enterprise_track(workdir: Path, protocol: dict[str, Any], out: Path, quick: 
         "category_counts": dict(sorted(Counter(q["category"] for q in queries).items())),
         "category_groups": enterprise.CATEGORY_GROUPS, "evidence_loss": funnel, "trace_quality": quality,
         "gates": gates, "task_success_by_category": dict(sorted(by_category.items())),
+        "operations": operations_summary(recorder.spans), "collection": _collection(recorder, documents),
         "paired_study": study,
         "fact_coverage_audit": enterprise.fact_coverage_audit(runtime.service, queries, strategy),
         "reconciliation_before_changes": enterprise.corpus_reconciliation(runtime),
@@ -383,6 +439,7 @@ def enterprise_track(workdir: Path, protocol: dict[str, Any], out: Path, quick: 
                                                                  [q["query_id"] for q in queries]),
     }
     result["change_propagation"] = enterprise.propagation_suite(runtime)       # mutates the corpus: runs last
+    result["concurrent_updates"] = enterprise.concurrent_updates(runtime)
     result["reconciliation_after_changes"] = enterprise.corpus_reconciliation(runtime)
 
     # ---- decision ------------------------------------------------------------------------
@@ -420,7 +477,9 @@ def enterprise_track(workdir: Path, protocol: dict[str, Any], out: Path, quick: 
         primary_labels_reviewed=False, completeness=comp, unresolved_grader_disagreements=None,
         primary_metric=metric, retrieval_delta=delta, min_useful_gain=dec["min_useful_gain"],
         protected_slices=slices, frozen_bundles=False,
-        boundaries_protected=not result["change_propagation"]["leaking_changes"], rollback_plan=False,
+        boundaries_protected=(not result["change_propagation"]["leaking_changes"]
+                              and result["concurrent_updates"]["correct"] == result["concurrent_updates"]["n_cases"]),
+        rollback_plan=False,
         task_cost="not measured (extractive answerer: no model cost)",
         latency=f"request p50 {_p50(p50[cfg['baseline_arm']])} ms baseline, {_p50(p50[cfg['candidate_arm']])} ms "
                 "candidate (in-process, one machine)")
@@ -449,6 +508,9 @@ def enterprise_track(workdir: Path, protocol: dict[str, Any], out: Path, quick: 
     prop = result["change_propagation"]
     card.add(ratio("changes_propagated_on_all_caller_paths", prop["propagated"], prop["n_changes"],
                    Track.ENTERPRISE, SYN))
+    conc = result["concurrent_updates"]
+    card.add(ratio("concurrent_updates_ending_in_the_latest_version", conc["correct"], conc["n_cases"],
+                   Track.ENTERPRISE, SYN, notes="one in-process worker; ordering rule of the code path only"))
     card.add(ratio("trace_coverage", quality["tasks_with_terminal_event"], quality["n_assigned_tasks"],
                    Track.ENTERPRISE, SYN))
     for name, reason in (("mixed-workload latency under load", "needs a running API stack; locustfile provided"),
@@ -492,6 +554,7 @@ def evaluator_checks() -> dict[str, Any]:
     frozen = [{"id": v["statement_id"], "verdict": v["verdict"]} for v in det["verdicts"]]
     by_id = {s.statement_id: s for s in statements}
     return {
+        "case_book": case_book_status(),
         "attribution_challenge": challenge.run_attribution_challenge(),
         "judge_calibration": {
             "n_statements": len(statements), "label_status": "proposed_unreviewed",
@@ -514,6 +577,27 @@ def evaluator_checks() -> dict[str, Any]:
     }
 
 
+def case_book_status() -> dict[str, Any]:
+    """The 36 scenario specifications as versioned cases.  They are proposals, so all of them go
+    to the evolving challenge set; the stable benchmark is the frozen query sets of the two
+    tracks (versioned by file hash in the run manifests), and NO protected confirmation set
+    exists yet — which is reported, not papered over."""
+    spec = scenarios.load_scenarios()
+    book = casebook.CaseBook()
+    rejected: dict[str, str] = {}
+    for case in casebook.cases_from_scenarios(spec):
+        try:
+            book.add(case, "challenge")
+        except ValueError as exc:
+            rejected[case.case_id] = str(exc)
+    summary = book.summary()
+    return {**summary, "rejected_cases": rejected, "scenario_set_version": spec["version"],
+            "labels_needing_refresh": book.stale_labels({"scenario_set": spec["version"]}),
+            "confirmation_set": "none exists: a separately protected confirmation set must be built and held by "
+                                "someone who does not tune the system",
+            "stable_benchmark": "the frozen query sets (file hashes are in the run manifests)"}
+
+
 def _stability(judge: Any, statements: list[Any], perturb: Any) -> dict[str, Any]:
     report = judges.perturbation_stability(judge, statements, perturb, perturb.__name__)
     return {k: v for k, v in report.items() if not isinstance(v, list)}
@@ -525,38 +609,103 @@ def _drift(frozen: list[dict[str, Any]], judge: Any, by_id: dict[str, Any]) -> d
 
 
 def monitoring_checks(dev_events: list[dict[str, Any]], test_events: list[dict[str, Any]],
-                      protocol: dict[str, Any]) -> dict[str, Any]:
-    """Sampling and drift tooling exercised on the two evaluation stages (NOT on production
-    traffic): the validation stage plays the baseline window, the held-out stage the current
-    one."""
+                      protocol: dict[str, Any], versions: dict[str, str] | None = None,
+                      windows: dict[str, dict[str, dict[str, Any]]] | None = None) -> dict[str, Any]:
+    """Sampling, grading-queue, drift and daily-review tooling exercised on the two evaluation
+    stages (NOT on production traffic): the validation stage plays the baseline window, the
+    held-out stage the current one.  ``windows``: the tracked measures of each stage
+    (``patient_study.window_measures``)."""
     cfg = protocol["monitoring"]
     plan = monitoring.SamplingPlan(base_rate=cfg["sampling"]["base_rate"], always=("failed",),
                                    seed=cfg["sampling"]["seed"])
-    sample = monitoring.draw_sample(dev_events + test_events, plan)
-    weighted = monitoring.design_weighted_rate(sample["sampled"], "failed")
     population = dev_events + test_events
-    true_rate = sum(1 for e in population if e["failed"]) / len(population) if population else None
+    # eligibility and privacy are filtered BEFORE sampling: a request without a verifiable
+    # audit has nothing a grader could read
+    sample = monitoring.draw_sample(population, plan, eligible=lambda e: e["gradable"])
+    weighted = monitoring.design_weighted_rate(sample["sampled"], "failed")
+    eligible = [e for e in population if e["gradable"]]
+    true_rate = sum(1 for e in eligible if e["failed"]) / len(eligible) if eligible else None
+
+    # the grading queue: every sampled event is enqueued; the grade is the deterministic audit's
+    # verdict, which already exists, so each job completes at once and nothing is reviewed
+    queue = monitoring.GradingQueue()
+    for position, event in enumerate(sample["sampled"]):
+        queue.enqueue(event["event_id"], event["window"], float(position))
+        queue.complete(event["event_id"], event["outcome"], float(position))
+    queue_report = queue.report(expected=sample["n_sampled"], now=float(len(sample["sampled"])))
+    for timing in ("queue_age_max", "queue_age_p95", "scoring_delay_p95"):
+        queue_report.pop(timing)
 
     def window(events: list[dict[str, Any]]) -> dict[str, Any]:
         n = len(events)
         return {"n": n, "input": {"query_category": dict(Counter(e["stratum"] for e in events)),
-                                  "query_mode": dict(Counter(e["mode"] for e in events))},
+                                  "query_mode": dict(Counter(e["mode"] for e in events)),
+                                  "query_length": dict(Counter(e["length_band"] for e in events))},
                 "quality": {"task_success": sum(1 for e in events if not e["failed"]) / n if n else None,
                             "refusal": sum(1 for e in events if e["abstained"]) / n if n else None},
-                "system": {}}
+                "system": {"errors": sum(1 for e in events if e["error"]) / n if n else None}}
+
+    def by_slice(events: list[dict[str, Any]]) -> dict[str, dict[str, float]]:
+        cells: dict[str, list[dict[str, Any]]] = {}
+        for event in events:
+            cells.setdefault(event["stratum"], []).append(event)
+        return {s: {"n": len(rows), "rate": sum(1 for e in rows if e["failed"]) / len(rows)}
+                for s, rows in sorted(cells.items())}
 
     drift = monitoring.drift_report(window(dev_events), window(test_events), cfg["drift"]["psi_alert"],
                                     cfg["drift"]["relative_alert"], cfg["drift"]["min_window_n"])
-    return {
+    out: dict[str, Any] = {
         "sampling": {"plan": {"base_rate": plan.base_rate, "always": list(plan.always), "seed": plan.seed},
                      **{k: v for k, v in sample.items() if k != "sampled"},
-                     "design_weighted_failure_rate": weighted, "full_population_failure_rate": true_rate,
+                     "design_weighted_failure_rate": weighted, "eligible_population_failure_rate": true_rate,
                      "naive_sample_failure_rate": weighted["unweighted_rate"]},
-        "grading_queue": monitoring.grading_queue_reconciliation(
-            expected=sample["n_sampled"], enqueued=sample["n_sampled"], completed=sample["n_sampled"], reviewed=0),
+        "grading_queue": {**queue_report,
+                          "queue_age_and_scoring_delay": "not measured: the grade is the deterministic audit's "
+                                                         "verdict, computed in the request's own process; no "
+                                                         "asynchronous grader or reviewer exists"},
         "drift_validation_vs_held_out": drift,
+        "drift_dimensions_not_measured": {
+            "modality_availability, source_revision, unit_mix": "identical by construction: both stages query one "
+                                                                "frozen fabricated cohort",
+            "latency, retries, cost, missing_traces": "single in-process requests; no time series exists"},
+        "failure_rate_within_slices": monitoring.within_slice_deltas(by_slice(dev_events), by_slice(test_events)),
+        "experiment_plan": experiment_plan_status(cfg.get("experiment_plan") or {}),
         "note": "evaluation stages stand in for time windows; no production traffic exists",
     }
+    if windows is not None:
+        current, baseline = windows["held_out"], windows["validation"]
+        measures = {}
+        for name, m in current.items():
+            interval = (monitoring.wilson_interval(m["numerator"], m["denominator"])
+                        if m.get("denominator") else None)
+            measures[name] = {**m, "interval_95": list(interval) if interval else None,
+                              "interval_method": "Wilson score" if interval else "not computed"}
+        out["daily_review"] = monitoring.daily_review(
+            "held-out stage", "validation stage", eligible=len(test_events),
+            evaluated=sum(1 for e in test_events if e["gradable"]), versions=versions or {}, measures=measures,
+            previous={name: m.get("value") for name, m in baseline.items()})
+        out["daily_review"]["not_shown"] = {
+            "p95, timeout and fallback rates": "see the operations summary; no timeout or fallback was triggered",
+            "grading backlog": queue_report["backlog"], "spend": "not measured: no model cost and no price declared",
+            "reviewer disagreement": "NOT EXECUTED: no reviewer"}
+    return out
+
+
+def experiment_plan_status(declared: dict[str, Any]) -> dict[str, Any]:
+    """The randomized A/B study is NOT EXECUTED: there is no deployment, no user and no approval.
+    What can be checked here is whether the draft plan is complete enough to be run at all."""
+    plan = monitoring.ExperimentPlan(
+        name=str(declared.get("name") or "undeclared"), allocation=dict(declared.get("allocation") or {}),
+        primary_endpoint=str(declared.get("primary_endpoint") or ""),
+        minimum_useful_effect=declared.get("minimum_useful_effect"), planned_sample=declared.get("planned_sample"),
+        duration=str(declared.get("duration") or ""), stopping_rules=tuple(declared.get("stopping_rules") or ()),
+        guardrails=tuple(declared.get("guardrails") or ()),
+        randomization_unit=str(declared.get("randomization_unit") or ""),
+        approved_for_research_study=bool(declared.get("approved_for_research_study")),
+        task_source=str(declared.get("task_source") or ""))
+    problems = plan.problems()
+    return {"status": "not_executed", "reason": "no deployment, no research users and no approval exist",
+            "draft": declared, "plan_problems": problems, "may_run": not problems}
 
 
 def task_events(runs: list[ps.TaskRun], window: str) -> list[dict[str, Any]]:
@@ -564,10 +713,41 @@ def task_events(runs: list[ps.TaskRun], window: str) -> list[dict[str, Any]]:
     for run in runs:
         audit = run.audit
         failed = audit is None or not audit.task_passed
-        out.append({"event_id": f"{window}:{run.task.task_id}", "stratum": run.task.query.category or "uncategorised",
+        words = len((run.task.query.query_text or "").split())
+        out.append({"event_id": f"{window}:{run.task.task_id}", "window": window,
+                    "stratum": run.task.query.category or "uncategorised",
                     "mode": run.task.query.query_mode, "failed": failed, "outcome": "failed" if failed else "ok",
-                    "abstained": bool(audit and audit.abstained)})
+                    "abstained": bool(audit and audit.abstained), "error": bool(run.error),
+                    "gradable": audit is not None,
+                    "length_band": "no text" if not words else "1-10 words" if words <= 10 else "11-30 words"
+                    if words <= 30 else "over 30 words"})
     return out
+
+
+def failure_clusters(runs: list[ps.TaskRun], funnel: dict[str, Any]) -> list[dict[str, Any]]:
+    """Failed tasks grouped by the first stage that lost one of their required facts and by the
+    kind of failure, so that one boundary is examined at a time."""
+    order = [row["stage"] for row in funnel["stages"]]
+    failures = []
+    for run in runs:
+        audit = run.audit
+        if audit is not None and audit.task_passed:
+            continue
+        lost = [funnel["lost_at"][f.fact_id] for f in run.task.facts if f.fact_id in funnel["lost_at"]]
+        stage = min(lost, key=order.index) if lost else "no required fact lost"
+        if audit is None:
+            kind = "request_error"
+        elif audit.abstained:
+            kind = "refused"
+        elif audit.count("contradicted"):
+            kind = "contradicted_statement"
+        elif audit.count("insufficient") or audit.count("unverifiable"):
+            kind = "unsupported_or_unverifiable_statement"
+        else:
+            kind = "incomplete_answer"
+        failures.append({"stage": stage, "error_class": kind,
+                         "trace_id": run.traced.trace_id if run.traced else None})
+    return monitoring.cluster_failures(failures)
 
 
 # --------------------------------------------------------------------------- #
@@ -583,6 +763,7 @@ def build_review_package(output_dir: Path, workdir: Path | None = None, quick: b
     os.environ.setdefault("DO_NOT_TRACK", "true")
     protocol = load_protocol()
     output_dir.mkdir(parents=True, exist_ok=True)
+    started = time.perf_counter()
     with tempfile.TemporaryDirectory() as tmp:
         work = workdir or Path(tmp)
         patient = patient_track(work, protocol, output_dir, quick)
@@ -623,6 +804,20 @@ def build_review_package(output_dir: Path, workdir: Path | None = None, quick: b
             "not_executed": [{"item": a, "track": b, "reason": c} for a, b, c in NOT_EXECUTED],
         }
         results["scorecards"] = {name: card.as_dict() for name, card in cards.items()}
+        # the evaluation budget, separate from the product's cost: measured quantities only
+        open_findings = len(evidence.open_findings) + len(company_evidence.open_findings)
+        results["evaluation_cost"] = {
+            **judges.evaluation_cost(
+                grader_tokens=0, review_minutes=0.0, replay_seconds=round(time.perf_counter() - started, 1),
+                storage_bytes=sum(f.stat().st_size for f in (output_dir / "traces").glob("*.jsonl")),
+                completion_lag_seconds=None, confirmed_defects=0),
+            "notes": {"grader_tokens": "no language-model grader ran",
+                      "review_minutes": "no reviewer took part",
+                      "replay_seconds": "wall clock of both tracks, the evaluator checks and the scenarios, one "
+                                        "process on one machine",
+                      "storage_bytes": "span files written by this run",
+                      "confirmed_defects": f"0 independently confirmed; {open_findings} open scenario findings await "
+                                           "a reviewer and are not counted as confirmed"}}
         write_package(output_dir, results, cards, {"patient": (evidence, patient_decision),
                                                    "enterprise": (company_evidence, company_decision)})
     return results

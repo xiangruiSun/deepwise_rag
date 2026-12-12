@@ -337,6 +337,17 @@ def judge_drift(frozen_outputs: list[dict[str, Any]], rescore: Callable[[dict[st
             "agreement_with_frozen": 1.0 - len(changed) / len(frozen_outputs) if frozen_outputs else None}
 
 
+def wilson_interval(numerator: float, denominator: float, z: float = 1.959964) -> tuple[float, float] | None:
+    """Wilson score interval of a proportion (95% by default); ``None`` for an empty denominator."""
+    if denominator <= 0:
+        return None
+    p = numerator / denominator
+    centre = p + z * z / (2 * denominator)
+    half = z * math.sqrt(p * (1 - p) / denominator + z * z / (4 * denominator * denominator))
+    scale = 1 + z * z / denominator
+    return max(0.0, (centre - half) / scale), min(1.0, (centre + half) / scale)
+
+
 def daily_review(window: str, baseline_window: str, eligible: int, evaluated: int, versions: dict[str, str],
                  measures: dict[str, dict[str, Any]], previous: dict[str, float | None] | None = None,
                  ) -> dict[str, Any]:

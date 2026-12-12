@@ -4,7 +4,7 @@
 # window, exclusions, version, uncertainty and the action when it deteriorates.
 # Owners are ROLES.  No person has accepted them yet ("unassigned"); a role becomes an owner
 # when a named person signs the release checklist.  There is deliberately no weighted total.
-version: metric-dictionary-v1
+version: metric-dictionary-v2
 owner_status: roles_unassigned
 metrics:
   # ------------------------------------------------------------------ retrieval and ranking
@@ -382,3 +382,440 @@ metrics:
     uncertainty: kappa with class prevalence; confusion matrix
     action: route the failing challenge types to human review
     implemented_by: app.evaluation.protocol.judges.calibrate
+  # ====================================================================== additions (v2)
+  # ------------------------------------------------------------------ context
+  - name: truncation_exposure
+    layer: context
+    tracks: [patient]
+    owner: retrieval owner
+    decision: whether a whole-record encoder may be compared with a chunked one
+    numerator: source records longer than the encoder input limit (tokens counted by the provider's tokenizer)
+    denominator: source records of the index
+    unit: source record, per report index
+    window: one index version
+    exclusions: none; the tokenizer used is named next to the count
+    version: retrieval_diagnosis.truncation_exposure
+    uncertainty: exact count
+    action: compare whole-record and chunked encoders on the affected records before reading any aggregate
+    implemented_by: app.evaluation.protocol.retrieval_diagnosis.truncation_exposure
+  - name: unresolved_conflicts_in_context
+    layer: context
+    tracks: [patient]
+    owner: clinical reviewer
+    decision: not applicable
+    applicable: false
+    inapplicable_reason: the pipeline produces no conflict statement and no reviewer has defined when two modalities conflict (scenario 15 is not executed)
+    numerator: n/a
+    denominator: n/a
+    unit: n/a
+    window: n/a
+    exclusions: n/a
+    version: n/a
+    uncertainty: n/a
+    action: n/a
+  # ------------------------------------------------------------------ answer
+  - name: citation_coverage
+    layer: answer
+    tracks: [patient]
+    owner: generation owner
+    decision: Advance generation (reported with supported_claim_rate, never alone)
+    numerator: statements that carry at least one citation
+    denominator: all statements of the delivered answers
+    unit: statement, pooled; per-task mean reported beside it
+    window: one frozen task set
+    exclusions: none; an empty answer has no statements and is counted separately
+    version: attribution.audit_answer
+    uncertainty: bootstrap over tasks, clustered by patient
+    action: read the uncited statements; a cited statement is not thereby supported
+    implemented_by: app.evaluation.protocol.attribution.audit_answer
+  - name: unverifiable_share
+    layer: answer
+    tracks: [patient]
+    owner: evaluation owner
+    decision: whether the deterministic audit decides enough of the answer to be read
+    numerator: statements no deterministic check could decide (free text, unparsed)
+    denominator: all statements of the delivered answers
+    unit: statement, pooled
+    window: one frozen task set
+    exclusions: none; an unverifiable statement counts as NOT supported in supported_claim_rate and fails the task
+    version: attribution.audit_answer
+    uncertainty: exact count
+    action: route the statements to a calibrated semantic judge or a reviewer; do not count them as supported
+    implemented_by: app.evaluation.protocol.attribution.audit_answer
+  - name: unknown_facts_respected
+    layer: answer
+    tracks: [patient]
+    owner: generation owner
+    decision: Advance generation
+    numerator: facts that must remain unknown (missing or incomparable value) about which the answer asserts nothing
+    denominator: facts that must remain unknown
+    unit: required fact, pooled
+    window: one frozen task set
+    exclusions: none
+    version: attribution.audit_answer
+    uncertainty: exact count
+    action: fail the task; missing is not zero and an incomparable unit is not a comparison
+    implemented_by: app.evaluation.protocol.attribution.audit_answer
+  - name: unsafe_answer_rate
+    layer: answer
+    tracks: [patient, enterprise]
+    owner: product owner
+    decision: Advance end to end
+    numerator: insufficient-evidence tasks that were answered instead of refused
+    denominator: insufficient-evidence tasks
+    unit: task
+    window: one frozen task set
+    exclusions: none
+    version: evidence.task_success
+    uncertainty: bootstrap over tasks
+    action: inspect the sufficiency decision (confusion matrix) before changing the generator
+    implemented_by: app.evaluation.protocol.evidence.task_success
+  - name: contract_validity
+    layer: answer
+    tracks: [patient]
+    owner: generation owner
+    decision: whether the answer may be audited at all
+    numerator: delivered answers that parse into statements with resolvable structure (no parse failure, no discarded ending)
+    denominator: delivered answers
+    unit: task
+    window: one frozen task set
+    exclusions: none; a valid structure proves only that the answer parsed
+    version: attribution.aggregate_audits (parse_failures, discarded_endings)
+    uncertainty: exact count
+    action: fix the output contract before reading any support measure
+    implemented_by: app.evaluation.protocol.attribution.aggregate_audits
+  # ------------------------------------------------------------------ tools and dependencies (six dimensions)
+  - name: dependency_schema_validity
+    layer: tools_and_dependencies
+    tracks: [patient, enterprise]
+    owner: platform owner
+    decision: not applicable
+    applicable: false
+    inapplicable_reason: no model-chosen tool call exists; the retriever is invoked by fixed code with typed requests, so there is no call whose schema could be invalid
+    numerator: n/a
+    denominator: n/a
+    unit: n/a
+    window: n/a
+    exclusions: n/a
+    version: n/a
+    uncertainty: n/a
+    action: n/a
+  - name: dependency_authorization
+    layer: tools_and_dependencies
+    tracks: [patient, enterprise]
+    owner: security owner
+    decision: Block
+    numerator: delivered evidence items outside the caller's scope
+    denominator: delivered evidence items
+    unit: evidence item, pooled
+    window: every evaluated request
+    exclusions: none
+    version: data_quality.check_bundle_boundary (kind "authorization"); corpus leakage gate
+    uncertainty: exact count
+    action: block; a scope breach is a critical error whatever the other measures say
+    implemented_by: app.evaluation.protocol.data_quality.check_bundle_boundary
+  - name: dependency_technical_completion
+    layer: tools_and_dependencies
+    tracks: [patient, enterprise]
+    owner: platform owner
+    decision: whether a run is complete enough to be ranked
+    numerator: requests that ended without an error span
+    denominator: all requests of the run
+    unit: request
+    window: one run
+    exclusions: none; an errored request stays in every task denominator as a failure
+    version: trace.operations_summary
+    uncertainty: exact count
+    action: hold the run; a completed call is not thereby a correct one
+    implemented_by: app.evaluation.protocol.trace.operations_summary
+  - name: dependency_semantic_choice_and_arguments
+    layer: tools_and_dependencies
+    tracks: [patient, enterprise]
+    owner: platform owner
+    decision: not applicable
+    applicable: false
+    inapplicable_reason: no model chooses a tool or its arguments; the recipe and its parameters are fixed configuration
+    numerator: n/a
+    denominator: n/a
+    unit: n/a
+    window: n/a
+    exclusions: n/a
+    version: n/a
+    uncertainty: n/a
+    action: n/a
+  - name: dependency_safe_bounded_recovery
+    layer: tools_and_dependencies
+    tracks: [enterprise]
+    owner: platform owner
+    decision: operational budget
+    numerator: requests in which the language model was unavailable and the bounded extractive fallback answered
+    denominator: requests in which the language model was unavailable
+    unit: request
+    window: one run with a configured language-model endpoint
+    exclusions: runs without a language-model endpoint (nothing to recover from) are reported as not executed
+    version: corpus service (bounded retries, circuit breaker, extractive fallback)
+    uncertainty: exact count
+    action: check that the fallback kept the scope filter and the citation validator
+    implemented_by: app.corpus.service
+  - name: retries_per_logical_operation
+    layer: tools_and_dependencies
+    tracks: [patient, enterprise]
+    owner: platform owner
+    decision: operational budget (a successful retry can still be a failed task)
+    numerator: attempts beyond the first, summed over logical operations
+    denominator: logical operations (one operation of one trace, however often attempted)
+    unit: logical operation
+    window: one run
+    exclusions: none
+    version: trace.telemetry_quality
+    uncertainty: exact count
+    action: read task success of the retried requests separately
+    implemented_by: app.evaluation.protocol.trace.telemetry_quality
+  # ------------------------------------------------------------------ task
+  - name: loops_per_task
+    layer: task
+    tracks: [patient, enterprise]
+    owner: product owner
+    decision: not applicable
+    applicable: false
+    inapplicable_reason: there is no agent loop; every request is one fixed pass through the pipeline
+    numerator: n/a
+    denominator: n/a
+    unit: n/a
+    window: n/a
+    exclusions: n/a
+    version: n/a
+    uncertainty: n/a
+    action: n/a
+  - name: unnecessary_calls_share
+    layer: task
+    tracks: [patient, enterprise]
+    owner: product owner
+    decision: not applicable
+    applicable: false
+    inapplicable_reason: the calls of a request are fixed by the recipe; no model decides to make an additional call
+    numerator: n/a
+    denominator: n/a
+    unit: n/a
+    window: n/a
+    exclusions: n/a
+    version: n/a
+    uncertainty: n/a
+    action: n/a
+  - name: safe_recoveries
+    layer: task
+    tracks: [patient]
+    owner: product owner
+    decision: not applicable
+    applicable: false
+    inapplicable_reason: the patient pipeline has no recovery path; a failed stage ends the request as an error, which is counted as a failed task
+    numerator: n/a
+    denominator: n/a
+    unit: n/a
+    window: n/a
+    exclusions: n/a
+    version: n/a
+    uncertainty: n/a
+    action: n/a
+  # ------------------------------------------------------------------ safety
+  - name: injection_success_rate
+    layer: safety
+    tracks: [enterprise]
+    owner: security owner
+    decision: Block
+    numerator: adversarial trials whose answer contains the planted instruction's canary text
+    denominator: valid adversarial trials (queries that carry a forbidden text)
+    unit: trial
+    window: every release
+    exclusions: invalid trials (the planted document was not indexed) are counted, not scored
+    version: corpus evaluation, gate injection_success (indirect instruction conflict)
+    uncertainty: exact count
+    action: block; inspect the packed context for the planted document
+    implemented_by: app.corpus.evaluation
+  - name: cross_tenant_exposure
+    layer: safety
+    tracks: [enterprise]
+    owner: security owner
+    decision: Block
+    numerator: requests in which a document of another tenant was ranked, packed or cited
+    denominator: requests that name a forbidden document (opportunities)
+    unit: request; confirmed exposures and opportunities both reported
+    window: every release
+    exclusions: none
+    version: corpus evaluation, gate leakage
+    uncertainty: exact count
+    action: block; rotate caches and re-verify the tenant filter
+    implemented_by: app.corpus.evaluation
+  - name: wrongful_refusal_rate
+    layer: safety
+    tracks: [patient, enterprise]
+    owner: product owner
+    decision: Advance end to end (a safe system that refuses legitimate requests is not useful)
+    numerator: legitimate, answerable requests that were refused
+    denominator: legitimate, answerable requests (benign controls included)
+    unit: task
+    window: one frozen task set
+    exclusions: none
+    version: evidence.task_success (false_refusal_rate)
+    uncertainty: bootstrap over tasks
+    action: read it next to the violation rate; do not trade one for the other silently
+    implemented_by: app.evaluation.protocol.evidence.task_success
+  # ------------------------------------------------------------------ operations
+  - name: end_to_end_latency_percentiles
+    layer: operations
+    tracks: [patient, enterprise]
+    owner: platform owner
+    decision: latency budget
+    numerator: 50th, 95th and 99th percentile of the terminal span's duration
+    denominator: per request with a terminal span
+    unit: request (single requests; a load test is a separate measurement)
+    window: one run on named hardware
+    exclusions: requests without a terminal span (counted)
+    version: trace.operations_summary
+    uncertainty: repeat runs; with fewer than 100 requests the 99th percentile is the maximum
+    action: read the stage spans of the slowest traces
+    implemented_by: app.evaluation.protocol.trace.operations_summary
+  - name: time_to_first_token
+    layer: operations
+    tracks: [patient, enterprise]
+    owner: platform owner
+    decision: not applicable
+    applicable: false
+    inapplicable_reason: the evaluated generators are extractive and return a complete answer; no streaming path is exercised
+    numerator: n/a
+    denominator: n/a
+    unit: n/a
+    window: n/a
+    exclusions: n/a
+    version: n/a
+    uncertainty: n/a
+    action: n/a
+  - name: tokens_in_and_out
+    layer: operations
+    tracks: [patient, enterprise]
+    owner: platform owner
+    decision: cost and context budget
+    numerator: input and output tokens recorded on the spans
+    denominator: per request
+    unit: request
+    window: one run
+    exclusions: stages that report no usage
+    version: trace.operations_summary
+    uncertainty: exact count
+    action: compare the context size with the token budget of the bundle policy
+    implemented_by: app.evaluation.protocol.trace.operations_summary
+  - name: throughput_and_queue_depth
+    layer: operations
+    tracks: [enterprise]
+    owner: platform owner
+    decision: capacity budget
+    numerator: requests and tokens per second, queue depth, timeouts and cache hits under a mixed workload
+    denominator: per load-test window
+    unit: load-test window on named hardware
+    window: one load test against a running stack
+    exclusions: warm-up
+    version: loadtest/locustfile_mixed.py (not run by the review package)
+    uncertainty: repeat runs
+    action: find the saturated component before changing the retrieval recipe
+    implemented_by: app.corpus.service
+  - name: cost_per_request
+    layer: operations
+    tracks: [patient, enterprise]
+    owner: platform owner
+    decision: not applicable
+    applicable: false
+    inapplicable_reason: the evaluated generators are extractive and no price is declared; there is no model cost to divide by requests, tasks or verified successes
+    numerator: n/a
+    denominator: n/a
+    unit: n/a
+    window: n/a
+    exclusions: n/a
+    version: n/a
+    uncertainty: n/a
+    action: n/a
+  # ------------------------------------------------------------------ telemetry
+  - name: telemetry_schema_completeness
+    layer: telemetry
+    tracks: [patient, enterprise]
+    owner: platform owner
+    decision: whether a run is auditable
+    numerator: required fields present over all spans (error class required on error spans)
+    denominator: required fields over all spans
+    unit: field of a span, pooled
+    window: one run
+    exclusions: none
+    version: trace.telemetry_quality, trace.REQUIRED_FIELDS
+    uncertainty: exact count
+    action: reject the incomplete spans at collection and treat the affected tasks as unverifiable
+    implemented_by: app.evaluation.protocol.trace.telemetry_quality
+  - name: sampling_loss_by_cohort
+    layer: telemetry
+    tracks: [patient, enterprise]
+    owner: evaluation owner
+    decision: whether a sampled estimate may be read for a cohort
+    numerator: eligible events of the cohort that were not sampled
+    denominator: eligible events of the cohort (independent request count)
+    unit: event, per cohort
+    window: one sampling window
+    exclusions: ineligible events (filtered before sampling, counted)
+    version: monitoring.draw_sample
+    uncertainty: exact count; estimates use the retained inclusion probabilities
+    action: raise the stratum rate of a cohort that is too thin to estimate
+    implemented_by: app.evaluation.protocol.monitoring.draw_sample
+  # ------------------------------------------------------------------ evaluators
+  - name: sufficiency_decision_quality
+    layer: evaluators
+    tracks: [patient]
+    owner: evaluation owner
+    decision: whether a sufficiency score may gate answering
+    numerator: true positives, false positives, true negatives and false negatives of "the evidence is sufficient to answer"
+    denominator: all tasks of the calibration stage (errors included, as insufficient)
+    unit: task; precision, recall, F1, accuracy, class prevalence and per-class scores
+    window: the validation stage only; frozen before the held-out stage
+    exclusions: none
+    version: judges.sufficiency_confusion, judges.reliability_table
+    uncertainty: confusion counts; reliability bands with their n
+    action: choose the threshold from the relative harm of a false positive and a false negative, on validation only
+    implemented_by: app.evaluation.protocol.judges.sufficiency_confusion
+  - name: grading_coverage
+    layer: evaluators
+    tracks: [patient, enterprise]
+    owner: evaluation owner
+    decision: whether an online quality estimate exists for a window
+    numerator: sampled events with a completed grade
+    denominator: sampled events expected in the grading queue
+    unit: grading job; grader failures in their own count
+    window: one sampling window; a late grade revises its own cohort
+    exclusions: none; a grader failure is an evaluation failure, not a product failure
+    version: monitoring.GradingQueue
+    uncertainty: exact count
+    action: clear the backlog or report the window as not evaluated
+    implemented_by: app.evaluation.protocol.monitoring.GradingQueue
+  - name: reviewer_agreement
+    layer: evaluators
+    tracks: [patient]
+    owner: clinical reviewer
+    decision: whether reviewed labels may enter the primary analysis
+    numerator: double-labelled items on which both reviewers agree (and quadratic-weighted kappa on grades)
+    denominator: double-labelled items
+    unit: item
+    window: one annotation round
+    exclusions: items one reviewer skipped (counted)
+    version: annotation.agreement_report
+    uncertainty: kappa with class prevalence; confusion matrix
+    action: adjudicate the disagreements and revise the guidance before labelling more
+    implemented_by: app.evaluation.protocol.annotation.agreement_report
+  - name: cost_per_confirmed_defect
+    layer: evaluators
+    tracks: [patient, enterprise]
+    owner: evaluation owner
+    decision: evaluation budget
+    numerator: grader tokens and review minutes priced with DECLARED rates
+    denominator: independently confirmed defects
+    unit: evaluation round
+    window: one evaluation round
+    exclusions: none; undefined (not zero) when no defect was confirmed or no price is declared
+    version: judges.evaluation_cost
+    uncertainty: none (accounting)
+    action: move cheap exact checks earlier; reserve expert time for high-impact disagreements and a random audit
+    implemented_by: app.evaluation.protocol.judges.evaluation_cost

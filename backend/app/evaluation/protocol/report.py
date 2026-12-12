@@ -437,6 +437,16 @@ def main_report(results: dict[str, Any], cards: dict[str, Scorecard], check: dic
         table(["Score family", "Admissible point on validation", "Held-out evaluated"],
               [[fam, "yes" if s["choice"]["chosen"] else f"no — {s['choice']['reason']}",
                 "yes, once" if s["held_out"] else "no"] for fam, s in p["risk_coverage"].items()]), "",
+        "The decision \"the evidence is sufficient to answer\" on the validation stage. Truth: every required fact "
+        "is in the delivered context (registry-derived, proposed and unreviewed). A request that ended in an error "
+        "counts as insufficient.", "",
+        table(["Score family", "Policy", "TP", "FP", "TN", "FN", "Precision", "Recall", "F1", "Accuracy",
+               "Prevalence of sufficient", "Negative-class precision / recall"],
+              [row for fam, s in p["sufficiency_decision"].items() for row in _confusion_rows(fam, s)]), "",
+        "Reliability of the sufficiency scores read as confidences (they are NOT calibrated probabilities):", "",
+        table(["Score family", "Band", "n", "Mean score", "Observed share sufficient"],
+              [[fam, band["band"], band["n"], f(band["mean_confidence"]), f(band["observed_frequency"])]
+               for fam, s in p["sufficiency_decision"].items() for band in s["reliability"]]), "",
         "## 8. Data quality and leakage (patient track, fabricated)", "",
         table(["Check", "Result"], [
             ["Source / canonical / chunk / index reconciliation, one per report index",
@@ -523,6 +533,17 @@ def main_report(results: dict[str, Any], cards: dict[str, Scorecard], check: dic
         f"{prop['propagated']} of {prop['n_changes']} changes propagated; leaking changes: "
         f"{prop['leaking_changes'] or 'none'}. {prop['note']}. A restricted document stays in the raw index "
         f"({prop['raw_index_still_holds_removed_content']} cases) and is suppressed by the authorization filter.", "",
+        "### Concurrent updates", "",
+        table(["Case", "Commit order", "Expected visible version", "Canonical row", "Revisions visible by probe",
+               "Processor outcomes", "Final state is the latest version"],
+              [[r["case"], " -> ".join(r["commit_order"]),
+                "none (deleted)" if r["expected_visible_version"] is None else r["expected_visible_version"],
+                json.dumps(r["canonical_state"], sort_keys=True),
+                json.dumps(r["revisions_visible_by_probe"], sort_keys=True),
+                json.dumps(r["processor_outcomes"], sort_keys=True), f(r["final_state_is_the_latest_version"])]
+               for r in e["concurrent_updates"]["rows"]]), "",
+        f"{e['concurrent_updates']['correct']} of {e['concurrent_updates']['n_cases']} cases end in the latest "
+        f"version; {e['concurrent_updates']['note']}.", "",
         f"Registry versus index before the changes: "
         f"`{json.dumps(e['reconciliation_before_changes'], sort_keys=True)}`; after: "
         f"`{json.dumps(e['reconciliation_after_changes'], sort_keys=True)}`.", "",
@@ -539,6 +560,22 @@ def main_report(results: dict[str, Any], cards: dict[str, Scorecard], check: dic
             ["Orphan spans / duplicate events",
              f"{len(p['trace_quality']['orphan_spans'])} / {len(p['trace_quality']['duplicate_events'])}",
              f"{len(e['trace_quality']['orphan_spans'])} / {len(e['trace_quality']['duplicate_events'])}"],
+            ["Ambiguous joins (span id reused, or one task under several traces)",
+             len(p["trace_quality"]["ambiguous_joins"]), len(e["trace_quality"]["ambiguous_joins"])],
+            ["Retries / logical operations",
+             f"{p['trace_quality']['retries']} / {p['trace_quality']['logical_operations']}",
+             f"{e['trace_quality']['retries']} / {e['trace_quality']['logical_operations']}"],
+            ["Ingestion delay p95 (ms)", f(p["trace_quality"]["ingestion_delay_ms_p95"]),
+             f(e["trace_quality"]["ingestion_delay_ms_p95"])],
+            ["Collection: received / approved / rejected for a missing required field",
+             f"{p['collection']['n_received']} / {p['collection']['n_approved']} / {p['collection']['n_rejected']}",
+             f"{e['collection']['n_received']} / {e['collection']['n_approved']} / {e['collection']['n_rejected']}"],
+            ["Collection: attributes and evidence references redacted",
+             f"{p['collection']['redacted_attributes']} and {p['collection']['redacted_evidence_references']}",
+             f"{e['collection']['redacted_attributes']} and {e['collection']['redacted_evidence_references']}"],
+            ["Collection: sampling decisions recorded (probability: spans)",
+             json.dumps(p["collection"]["sampling_decisions"], sort_keys=True),
+             json.dumps(e["collection"]["sampling_decisions"], sort_keys=True)],
             ["OpenTelemetry SDK export", _status(gaps_p["otel_export"], ("exported", "complete", "private",
                                                                          "raw_identifiers_checked",
                                                                          "raw_identifier_occurrences")),
@@ -552,6 +589,22 @@ def main_report(results: dict[str, Any], cards: dict[str, Scorecard], check: dic
             ["MLflow: runner logging and reconstruction of one failed comparison",
              _status(gaps_p["mlflow_reconstruction"], ("runner_runs_logged", "reconstructable", "broken_links")),
              "not run on this track"]]), "",
+    ]
+    lines += [
+        "Operations measures read from the same spans (single requests, one process, one machine — not a load "
+        "test):", "",
+        table(["Measure", "Patient track", "Enterprise track"], [
+            ["Requests / with an end-to-end time",
+             f"{p['operations']['n_requests']} / {p['operations']['n_with_end_to_end_time']}",
+             f"{e['operations']['n_requests']} / {e['operations']['n_with_end_to_end_time']}"],
+            ["End-to-end ms p50 / p95 / p99", _percentiles(p["operations"]), _percentiles(e["operations"])],
+            ["Requests with an error span", p["operations"]["requests_with_an_error_span"],
+             e["operations"]["requests_with_an_error_span"]],
+            ["Requests that ended in an abstention", p["operations"]["abstained"], e["operations"]["abstained"]],
+            ["Tokens in / out (as reported by the generators)",
+             f"{f(p['operations']['tokens_in'], 0)} / {f(p['operations']['tokens_out'], 0)}",
+             f"{f(e['operations']['tokens_in'], 0)} / {f(e['operations']['tokens_out'], 0)}"]]), "",
+        "Not measured: " + "; ".join(f"{k} ({v})" for k, v in p["operations"]["not_measured"].items()) + ".", "",
     ]
     failed = p.get("failed_example")
     if failed:
@@ -588,7 +641,24 @@ def main_report(results: dict[str, Any], cards: dict[str, Scorecard], check: dic
         "reviewed).",
         f"- Drift, validation versus held-out stage: alerts "
         f"`{json.dumps(p['monitoring']['drift_validation_vs_held_out']['alerts'])}`, input PSI "
-        f"`{json.dumps(p['monitoring']['drift_validation_vs_held_out']['input'], sort_keys=True)}`.", "",
+        f"`{json.dumps(p['monitoring']['drift_validation_vs_held_out']['input'], sort_keys=True)}`; quality "
+        f"`{json.dumps(p['monitoring']['drift_validation_vs_held_out']['quality'], sort_keys=True)}`. Not measured: "
+        f"`{json.dumps(p['monitoring']['drift_dimensions_not_measured'], sort_keys=True)}`.",
+        f"- Failure rate within query categories, before reading the aggregate: aggregate delta "
+        f"{f(p['monitoring']['failure_rate_within_slices']['aggregate_delta'])}, largest within-slice delta "
+        f"{f(p['monitoring']['failure_rate_within_slices']['largest_within_slice_delta'])}, mix shift only: "
+        f"{f(p['monitoring']['failure_rate_within_slices']['mix_shift_only'])}.",
+        f"- Randomized A/B study: **NOT EXECUTED** ({p['monitoring']['experiment_plan']['reason']}). The draft plan "
+        f"in `protocol.yaml` may not run: `{json.dumps(p['monitoring']['experiment_plan']['plan_problems'])}`.", "",
+        *_daily_review(p["monitoring"].get("daily_review")),
+        "Failed validation tasks, clustered by the first stage that lost a required fact and by kind of failure:", "",
+        table(["First loss", "Kind of failure", "Tasks"],
+              [[c["stage"], c["error_class"], c["count"]] for c in p["failure_clusters"]]), "",
+        f"Versioned cases: `{json.dumps({k: v for k, v in ev['case_book'].items() if k != 'holdout'}, sort_keys=True)}`.",
+        "",
+        f"Evaluation budget of this run (separate from product cost): "
+        f"`{json.dumps({k: v for k, v in results['evaluation_cost'].items() if k != 'notes'}, sort_keys=True)}` — "
+        + "; ".join(f"{k}: {v}" for k, v in results["evaluation_cost"]["notes"].items()) + ".", "",
         "## 13. Decisions and release", "",
         "- [decision_memo_patient.md](decision_memo_patient.md): "
         f"**{d['patient']['decision']}**, scope *{d['patient']['scope']}*. "
@@ -615,6 +685,46 @@ def main_report(results: dict[str, Any], cards: dict[str, Scorecard], check: dic
               "`release_checklist.md`, `rca_example.md`, `not_executed.md`, `run_manifest_patient.json`, "
               "`run_manifest_enterprise.json`. Span files are written to `traces/` and are not committed.", ""]
     return "\n".join(lines)
+
+
+def _confusion_rows(family: str, study: dict[str, Any]) -> list[list[Any]]:
+    rows = []
+    for label, c in (("always answer (the product)", study["always_answer"]),
+                     ("threshold chosen on validation", study["at_chosen_threshold"])):
+        if c is None:
+            rows.append([family, f"{label}: none admissible", "", "", "", "", "", "", "", "", "", ""])
+            continue
+        name = label if "threshold" not in c else f"{label} ({c['threshold']:.2f})"
+        rows.append([family, name, c["tp"], c["fp"], c["tn"], c["fn"], f(c["precision"]), f(c["recall"]), f(c["f1"]),
+                     f(c["accuracy"]), f(c["prevalence_sufficient"]),
+                     f"{f(c['negative_class']['precision'])} / {f(c['negative_class']['recall'])}"])
+    return rows
+
+
+def _percentiles(operations: dict[str, Any]) -> str:
+    p = operations["end_to_end_ms"]
+    return f"{f(p['p50'], 1)} / {f(p['p95'], 1)} / {f(p['p99'], 1)}"
+
+
+def _daily_review(review: dict[str, Any] | None) -> list[str]:
+    if review is None:
+        return []
+    rows = []
+    for name, m in review["measures"].items():
+        counts = (f"{f(m['numerator'], 0)} / {f(m['denominator'], 0)}" if "denominator" in m
+                  else f"mean over {m.get('n_queries')} queries")
+        interval = m.get("interval_95")
+        rows.append([name, f(m.get("value")), counts,
+                     f"[{interval[0]:.3f}, {interval[1]:.3f}]" if interval else "not computed",
+                     "not measured" if m.get("day_over_day") is None else f"{m['day_over_day']:+.3f}"])
+    return [
+        f"Daily-review layout, with the two stages standing in for two days — window *{review['window']}*, matched "
+        f"baseline window *{review['baseline_window']}*; eligible {review['eligible']}, evaluated "
+        f"{review['evaluated']}, coverage {f(review['coverage'])}; versions: "
+        f"`{json.dumps(review['versions'], sort_keys=True)}`.", "",
+        table(["Measure", "Value", "Counts", "95% interval (Wilson)", "Change against the baseline window"], rows), "",
+        f"Tracked measures without a value: {review['untracked_measures'] or 'none'}. Not shown: "
+        f"`{json.dumps(review['not_shown'], sort_keys=True)}`.", ""]
 
 
 def _paths(view: dict[str, bool] | None) -> str:

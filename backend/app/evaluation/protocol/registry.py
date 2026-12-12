@@ -50,18 +50,26 @@ def validate_dictionary(dictionary: dict[str, Any], check_imports: bool = True) 
         target = metric.get("implemented_by")
         if not target:
             problems.append(f"{name}: no implementation is named")
-        elif check_imports:
-            module_name, _, attribute = target.rpartition(".")
-            try:
-                module = importlib.import_module(module_name)
-                if not hasattr(module, attribute):
-                    problems.append(f"{name}: {target} does not exist")
-            except ImportError:
-                try:
-                    importlib.import_module(target)
-                except ImportError:
-                    problems.append(f"{name}: {target} cannot be imported")
+        elif check_imports and not _resolves(target):
+            problems.append(f"{name}: {target} cannot be resolved to a module or an attribute of one")
     return problems
+
+
+def _resolves(target: str) -> bool:
+    """``target`` names an importable module, or an attribute of one.  The module form is tried
+    first so that the answer does not depend on which submodules happen to be imported."""
+    try:
+        importlib.import_module(target)
+        return True
+    except ImportError:
+        pass
+    module_name, _, attribute = target.rpartition(".")
+    if not module_name:
+        return False
+    try:
+        return hasattr(importlib.import_module(module_name), attribute)
+    except ImportError:
+        return False
 
 
 def render_dictionary(dictionary: dict[str, Any]) -> str:

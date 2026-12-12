@@ -576,11 +576,16 @@ def sufficiency_score(run: TaskRun, family: str) -> float:
 
 
 def abstention_tasks(runs: list[TaskRun], family: str = "bundle_completeness") -> list[abstention.AbstentionTask]:
-    """One abstention task per traced run.  Answerable-in-corpus and answerable-in-context come
-    from the required facts and the registry, not from the system's own report."""
+    """One abstention task per run.  Answerable-in-corpus and answerable-in-context come from
+    the required facts and the registry, not from the system's own report.
+
+    A run that ended in an error stays in the denominator: nothing verifiable was delivered, so
+    it scores zero sufficiency and counts as an unsupported answer wherever a policy answers."""
     out = []
     for run in runs:
         if run.traced is None or run.audit is None:
+            out.append(abstention.AbstentionTask(run.task.task_id, run.task.answerable, False, 0.0,
+                                                 correct_if_answered=False, cluster=run.task.cluster))
             continue
         required = [f for f in run.task.facts if not f.must_remain_unknown]
         in_corpus = run.task.answerable and all(run.presence.has("eligible_source", f) for f in required)
@@ -591,6 +596,45 @@ def abstention_tasks(runs: list[TaskRun], family: str = "bundle_completeness") -
                                              correct_if_answered=run.audit.task_passed and in_context,
                                              partially_supported=partial, cluster=run.task.cluster))
     return out
+
+
+def window_measures(ctx: AppContext, tasks: list[PatientTask], runs: list[TaskRun], policy: AccessPolicy,
+                    recipe_id: str, k: int = 10) -> dict[str, dict[str, Any]]:
+    """The tracked measures of the daily review for ONE window of requests (here: one
+    evaluation stage), each with its counts.  Rates are ``numerator / denominator``; the two
+    ranking measures are means over the scored queries, with their n."""
+    recipe = ctx.config.recipes[recipe_id]
+    per_query: dict[str, tuple[list[str], dict[str, int]]] = {}
+    for task in tasks:
+        try:
+            response = ctx.retrieval.search(search_request(ctx, task.query, recipe_id, k), policy, recipe)
+            per_query[task.query.query_id] = ([r.case_id for r in response.results], task.qrels)
+        except Exception:  # a failed query scores zero; it does not leave the window
+            per_query[task.query.query_id] = ([], task.qrels)
+    ranking = retrieval_diagnosis.unjudged_policy_comparison(per_query, k)
+    funnel = evidence_loss(runs)
+    alive = {row["stage"]: row["alive"] for row in funnel["stages"]}
+    delivered = aggregate_audits([r.audit for r in runs if r.audit is not None])
+    accuracy = delivered["pooled"]["attribution_accuracy"]
+    items = sum(r.boundary["n_items"] for r in runs if r.boundary)
+    scope = sum((r.boundary or {}).get("by_kind", {}).get("authorization", 0) for r in runs)
+    answerable = sum(1 for t in tasks if t.answerable)
+
+    def rate(numerator: float, denominator: float) -> dict[str, Any]:
+        return {"value": numerator / denominator if denominator else None, "numerator": numerator,
+                "denominator": denominator}
+
+    return {
+        "judged_coverage": {"value": ranking[f"judged_coverage@{k}"], "n_queries": ranking["n_scored_queries"]},
+        f"ndcg@{k}": {"value": ranking[f"ndcg@{k}_zero_gain"], "n_queries": ranking["n_scored_queries"]},
+        "required_fact_retention": rate(alive["final_bundle"], funnel["n_required_facts"]),
+        "supported_completeness": rate(alive["supported_answer"], funnel["n_required_facts"]),
+        # a run that ended in an error delivered nothing: it is a refusal the researcher did not ask for
+        "false_refusal": rate(delivered["false_refusals"]
+                              + sum(1 for r in runs if r.error and r.task.answerable), answerable),
+        "wrong_case_attribution": rate(accuracy["denominator"] - accuracy["numerator"], accuracy["denominator"]),
+        "scope_violations": rate(scope, items),
+    }
 
 
 # --------------------------------------------------------------------------- #

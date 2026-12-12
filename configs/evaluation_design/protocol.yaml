@@ -33,3 +33,18 @@ abstention:
 monitoring:
   sampling: {base_rate: 0.25, failure_rate: 1.0, seed: 13}
   drift: {psi_alert: 0.25, relative_alert: 0.20, min_window_n: 30}
+  # DRAFT of the randomized study of section 11.  NOT approved and NOT run: there is no
+  # deployment and no research user.  The empty fields must be declared by the study owner
+  # before any exposure; the tooling refuses to interpret a study whose plan has a gap.
+  experiment_plan:
+    name: retrieval-candidate-ab
+    approved_for_research_study: false
+    task_source: synthetic
+    randomization_unit: research team
+    allocation: {control: 0.5, candidate: 0.5}
+    primary_endpoint: verified comparison completion
+    minimum_useful_effect: null
+    planned_sample: null
+    duration: null
+    stopping_rules: []
+    guardrails: [scope_violations, query_patient_leakage, fabricated_citation]
