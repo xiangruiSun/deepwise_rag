@@ -520,3 +520,35 @@ def test_the_root_cause_record_inspects_every_boundary_and_needs_a_trace() -> No
     assert "neighbouring slices" in record and "untouched examples" in record
     assert "independently confirmed" in record and "Next review date" in record
     assert "NOT LINKED" in mo.rca_template("symptom", None)
+
+
+def _git(root, *args: str) -> None:
+    import subprocess
+
+    subprocess.run(["git", "-C", str(root), "-c", "user.email=test@example.invalid", "-c", "user.name=test",
+                    "-c", "commit.gpgsign=false", *args], check=True, capture_output=True)
+
+
+def test_a_commit_hash_beside_changed_code_is_not_called_clean(tmp_path) -> None:
+    import shutil
+
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
+    repo = tmp_path / "repo"
+    (repo / "backend" / "app").mkdir(parents=True)
+    (repo / "configs").mkdir()
+    (repo / "docs").mkdir()
+    (repo / "backend" / "app" / "module.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "configs" / "c.yaml").write_text("a: 1\n", encoding="utf-8")
+    _git(repo, "init", "-q")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "initial")
+    assert tr.working_tree_state(repo) == "clean"
+    (repo / "docs" / "note.md").write_text("outside the code paths\n", encoding="utf-8")
+    assert tr.working_tree_state(repo) == "clean"                         # documents do not produce numbers
+    (repo / "backend" / "app" / "module.py").write_text("x = 2\n", encoding="utf-8")
+    assert tr.working_tree_state(repo).startswith("modified: 1 path(s)")
+    (repo / "configs" / "new.yaml").write_text("b: 2\n", encoding="utf-8")   # an untracked configuration file counts
+    assert tr.working_tree_state(repo).startswith("modified: 2 path(s)")
+    assert tr.working_tree_state(tmp_path / "not_a_repository").startswith("unknown")
+    assert tr.working_tree_state(tmp_path).startswith("unknown")          # a directory without a repository

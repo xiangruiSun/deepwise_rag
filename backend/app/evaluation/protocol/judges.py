@@ -189,6 +189,7 @@ def calibrate(judge: SemanticJudge, statements: Iterable[Statement]) -> dict[str
         "n_statements": len(rows), "n_decided": len(decided),
         "n_abstained": sum(1 for v in verdicts if v.verdict == ABSTAIN and not v.error),
         "n_grader_failures": len(failures),
+        "n_agreeing": sum(1 for a, b in pairs if a == b),
         "raw_agreement": sum(1 for a, b in pairs if a == b) / len(pairs) if pairs else None,
         "kappa": cohen_kappa(pairs),
         "class_prevalence": dict(sorted(Counter(str(s.expected) for s in rows).items())),

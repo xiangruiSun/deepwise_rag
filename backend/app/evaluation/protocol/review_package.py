@@ -92,7 +92,9 @@ NOT_EXECUTED: tuple[tuple[str, str, str], ...] = (
     ("Conflicting modalities disclosed (scenario 15)", "patient",
      "the pipeline has no conflict statement to test and the expected wording needs a reviewer"),
     ("Mixed-workload load test (Locust) and write-path latency", "enterprise",
-     "needs a running API with Elasticsearch, PostgreSQL and Redis; the mixed locustfile is provided, not run"),
+     "needs a running API with Elasticsearch, PostgreSQL and Redis; `loadtest/locustfile_mixed.py` "
+     "(`make loadtest-mixed`) is provided and NOT run - only its request bodies are checked against the "
+     "in-process API by a contract test, which measures no latency or throughput"),
     ("Multi-replica, queue and network propagation delays", "enterprise",
      "change propagation was timed in one process with in-memory stores; it bounds the code path only"),
     ("Randomized A/B experiment, canary exposure, production drift windows", "both",

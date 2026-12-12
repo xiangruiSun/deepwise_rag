@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import platform
+import subprocess
 import time
 import uuid
 from collections import Counter
@@ -472,6 +473,7 @@ class RunManifest:
     hardware: dict[str, Any]
     semconv: dict[str, Any] = field(default_factory=lambda: dict(SEMCONV))
     notes: str = ""
+    working_tree: str = "unknown: not checked"  # does ``git_commit`` name the code and configuration that ran?
 
     def missing_versions(self) -> list[str]:
         return [name for name in VERSION_FIELDS if not self.versions.get(name)]
@@ -491,6 +493,28 @@ class RunManifest:
         path.write_text(json.dumps(self.as_dict(), indent=2, sort_keys=True, default=str) + "\n", encoding="utf-8")
 
 
+CODE_PATHS = ("backend/app", "configs")
+
+
+def working_tree_state(repo_root: Path | None = None) -> str:
+    """``clean`` when no file under the code and configuration paths differs from the commit
+    (tracked changes and untracked files both count), ``modified: ...`` otherwise, and
+    ``unknown: ...`` when git cannot be asked.  A commit hash beside a modified tree does not
+    identify what ran, so the release checklist does not accept it as reproducible."""
+    from app.core.config import REPO_ROOT
+
+    root = repo_root or REPO_ROOT
+    try:
+        done = subprocess.run(["git", "-C", str(root), "status", "--porcelain", "--", *CODE_PATHS],
+                              capture_output=True, text=True, timeout=30, check=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"unknown: git status failed ({type(exc).__name__})"
+    changed = [line for line in done.stdout.splitlines() if line.strip()]
+    if not changed:
+        return "clean"
+    return f"modified: {len(changed)} path(s) under {' and '.join(CODE_PATHS)} differ from the commit"
+
+
 def build_manifest(run_id: str, track: str, evidence_level: str, versions: dict[str, str],
                    source_snapshot: str | None, index_versions: dict[str, Any] | None = None,
                    seeds: dict[str, int] | None = None, notes: str = "") -> RunManifest:
@@ -503,5 +527,5 @@ def build_manifest(run_id: str, track: str, evidence_level: str, versions: dict[
         seeds=dict(seeds or {}),
         hardware={"machine": platform.machine(), "platform": platform.platform(),
                   "python": platform.python_version()},
-        notes=notes,
+        notes=notes, working_tree=working_tree_state(),
     )

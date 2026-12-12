@@ -13,7 +13,7 @@ NEURAL_SUITES := experiments/embedding_comparison.yaml experiments/chunking_comp
         run-baseline run-experiments run-neural-experiments select report serve frontend e2e-prepare e2e clean \
         up-platform up-monitoring test-security ingest-demo reindex index-sync index-check batch-demo eval \
         experiments benchmark loadtest capacity \
-        protocol-check protocol-scenarios protocol-report protocol-select test-protocol verify
+        protocol-check protocol-scenarios protocol-report protocol-select test-protocol verify loadtest-mixed
 CORPUS_DATA ?= data/corpus_synthetic
 CORPUS_RECORDS ?= 20000
 BENCH_URL ?= http://127.0.0.1:8000
@@ -135,6 +135,11 @@ loadtest: ## Locust load test against a RUNNING API (needs the 'load' extra)
 	CORPUS_QUERIES=$(CORPUS_DATA)/eval/queries.jsonl CORPUS_KEYS=$(BENCH_KEYS) $(PY) -m locust \
 	    -f loadtest/locustfile.py --host $(BENCH_URL) --headless -u 20 -r 5 -t 60s \
 	    --csv experiments/enterprise/benchmarks/locust
+
+loadtest-mixed: ## Mixed reads / comparisons / writes against a RUNNING API (evaluation design 02, section 9; NOT run offline)
+	CORPUS_QUERIES=$(CORPUS_DATA)/eval/queries.jsonl CORPUS_KEYS=$(BENCH_KEYS) $(PY) -m locust \
+	    -f loadtest/locustfile_mixed.py --host $(BENCH_URL) --headless -u 20 -r 5 -t 120s \
+	    --csv experiments/enterprise/benchmarks/locust_mixed
 
 capacity: ## Storage / shard / embedding-time estimate for 100M records (inputs are assumptions)
 	$(CLI) corpus capacity --records 100000000

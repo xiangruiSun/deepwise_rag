@@ -91,10 +91,18 @@ def test_everything_that_needs_people_models_or_restricted_data_is_not_executed(
 
 
 def test_the_run_manifests_freeze_every_version(package: dict[str, Any]) -> None:
+    states = set()
     for track in ("patient", "enterprise"):
         manifest = json.loads(_text(package, f"run_manifest_{track}.json"))
         assert manifest["missing_versions"] == [] and manifest["track"] == track
         assert manifest["seeds"] and manifest["hardware"]["python"] and manifest["manifest_hash"]
+        assert manifest["working_tree"].split(":")[0] in ("clean", "modified", "unknown")
+        states.add(manifest["working_tree"].split(":")[0])
+    # the checklist accepts a commit hash as reproducible only when it names the code that ran
+    row = next(r for r in package["results"]["release_checklist"]["rows"] if r["check"] == "reproducibility")
+    expected = "passed" if states == {"clean"} else "not_measured" if "unknown" in states else "failed"
+    assert row["status"] == expected
+    assert f"`{manifest['git_commit']}` (code and configuration: {manifest['working_tree']})" in _text(package, "report.md")
 
 
 # --------------------------------------------------------------------------- patient track

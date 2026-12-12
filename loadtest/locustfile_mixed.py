@@ -57,6 +57,29 @@ for _q in _QUERIES:
 _USERS = [(key, spec["tenant"]) for key, spec in _KEYS.items() if spec.get("tenant") in _READS]
 
 
+# Request bodies.  ``backend/tests/protocol/test_loadtest_contract.py`` validates each of them
+# against the API's own request models, because this file cannot run without a live API.
+def query_payload(question: str) -> dict[str, Any]:
+    return {"query": question}
+
+
+def retrieve_payload(question: str) -> dict[str, Any]:
+    return {"query": question, "top_k": 10}
+
+
+def feedback_payload(question: str, answer: dict[str, Any], rating: str) -> dict[str, Any]:
+    """Feedback on one answer: its trace id, a hash of the question (never the question) and the
+    cited chunk ids."""
+    return {"trace_id": answer["trace_id"], "rating": rating, "categories": [],
+            "query_hash": hashlib.sha256(question.encode()).hexdigest()[:32],
+            "chunk_ids": [c["chunk_id"] for c in answer.get("citations") or [] if c.get("chunk_id")][:5],
+            "index_version": answer.get("index_version")}
+
+
+def batch_payload(questions: list[str]) -> dict[str, Any]:
+    return {"items": [{"query": q} for q in questions]}
+
+
 def _signal(name: str) -> None:
     """Count one occurrence as its own Locust series (response time 0: it is a counter)."""
     events.request.fire(request_type="QUALITY", name=name, response_time=0, response_length=0, exception=None,
@@ -74,7 +97,7 @@ class MixedCorpusUser(HttpUser):
         self.last: dict[str, Any] | None = None
 
     def _ask(self, question: str, name: str) -> None:
-        with self.client.post("/v1/query", json={"query": question}, headers=self.headers, name=name,
+        with self.client.post("/v1/query", json=query_payload(question), headers=self.headers, name=name,
                               catch_response=True) as response:
             if response.status_code == 429:
                 response.success()  # back-pressure is an expected, controlled answer under overload
@@ -104,7 +127,7 @@ class MixedCorpusUser(HttpUser):
 
     @task(1)
     def retrieve(self) -> None:
-        self.client.post("/v1/retrieve", json={"query": random.choice(self.reads), "top_k": 10},
+        self.client.post("/v1/retrieve", json=retrieve_payload(random.choice(self.reads)),
                          headers=self.headers, name="/v1/retrieve")
 
     @task(1)
@@ -112,18 +135,14 @@ class MixedCorpusUser(HttpUser):
         """A write that competes with reads: privacy-safe feedback on the last answer."""
         if self.last is None:
             return
-        body = self.last["body"]
-        payload = {"query_hash": hashlib.sha256(self.last["question"].encode()).hexdigest()[:32],
-                   "rating": random.choice([1, -1]), "categories": [],
-                   "chunk_ids": [c.get("chunk_id") for c in body.get("citations") or [] if c.get("chunk_id")][:5],
-                   "index_version": body.get("index_version")}
+        payload = feedback_payload(self.last["question"], self.last["body"], random.choice(["up", "down"]))
         self.client.post("/v1/feedback", json=payload, headers=self.headers, name="/v1/feedback [write]")
 
     @task(1)
     def batch(self) -> None:
         """A queued job that competes for the bounded worker pool (not run inline)."""
-        items = [{"query": q} for q in random.sample(self.reads, k=min(3, len(self.reads)))]
-        with self.client.post("/v1/batch-jobs", json={"items": items}, headers=self.headers,
+        payload = batch_payload(random.sample(self.reads, k=min(3, len(self.reads))))
+        with self.client.post("/v1/batch-jobs", json=payload, headers=self.headers,
                               name="/v1/batch-jobs [write]", catch_response=True) as response:
             if response.status_code in (202, 429):
                 response.success()
