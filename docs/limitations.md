@@ -26,7 +26,8 @@ frozen configuration once on the held-out test set.
 | Imaging on real data | Neither open dataset has images; the imaging path is verified on synthetic volumes only |
 | Laboratory similarity as a relevance signal | Runs on real MIMIC-IV demo values, but a diagnosis-overlap proxy showed no advantage over chance (37 query stays; see [open_datasets.md](open_datasets.md)) |
 | GPU execution | Apple GPU (MPS) for embeddings and rerankers, checked to match CPU vectors; CUDA not exercised |
-| MLflow logging, OpenTelemetry export | Optional paths, not exercised |
+| MLflow logging, OpenTelemetry export | Exercised only on fabricated and synthetic data by the evaluation-design-02 package, and only when the optional packages are installed (they are not in the CI lock files): an in-memory OpenTelemetry exporter and a local SQLite MLflow store. No collector, tracking server, Prometheus or Grafana was involved. See [evaluation_design_02_as_built.md](evaluation_design_02_as_built.md) |
+| Evaluation design 02 on real data | Not run. The package under `experiments/evaluation_design_02/` used fabricated patient fixtures and the synthetic corpus; its labels, required facts and thresholds are proposed and unreviewed, and no reviewer took part |
 | Scale (≈20k studies, millions of events) | Text side measured on 20,400 PMC-Patients cases (Elasticsearch); structured side on 150k MIMIC-IV demo events. Millions of events not measured |
 | Compose `tracking` (MLflow) profile | Defined but never started (the `llm` profile is verified) |
 

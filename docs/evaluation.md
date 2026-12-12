@@ -6,6 +6,12 @@ historical INSPECT cases?*
 
 Nothing here presumes an answer. The more sophisticated option must earn its place.
 
+A later design, [evaluation_design_02.md](evaluation_design_02.md), adds a second layer on top of this
+protocol: two separate tracks, stage-wise evidence loss, statement-level attribution, abstention,
+decision rules and an operating standard. What of it is implemented, what ran and what did not is in
+[evaluation_design_02_as_built.md](evaluation_design_02_as_built.md). Nothing described below was
+replaced: the metrics, the selection policy and the final-test lock on this page are unchanged.
+
 ## Task
 
 Retrospective, **report-available** case retrieval. At query time the query patient's impression,

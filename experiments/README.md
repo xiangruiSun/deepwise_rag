@@ -34,6 +34,19 @@ Results on two small open datasets and with local open-source LLMs — see
 These are real data, but **not INSPECT**: no CT images, no radiology impressions, and labels that are
 not clinician judgments.
 
+## `evaluation_design_02/`
+
+The first review package of [docs/evaluation_design_02.md](../docs/evaluation_design_02.md), written by
+`make protocol-report`: one scorecard and one unsigned decision memo per track, the evidence-loss
+analysis, the annotation protocol, the attribution challenge set, the risk-coverage comparison, the
+scenario results, the metric dictionary, the release checklist and the list of what was not executed.
+Start with `report.md`; `ENVIRONMENT.md` says how it was produced.
+
+**Fabricated patient fixtures and the synthetic enterprise corpus only.** No language model, no neural
+model, no reviewer, no INSPECT data. Labels and thresholds are proposed and unreviewed. The files hold
+no record identifier: identifiers are replaced by opaque tokens before export, and the span files in
+`traces/` are not committed.
+
 ## Adding real results
 
 After running suites on authorized INSPECT data, copy only the aggregate report (no per-query files,

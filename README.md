@@ -155,6 +155,24 @@ example of the output format. It is pipeline verification only.
 `configs/experiments/pmc/` holds the same stages for PMC-Patients (embedding, chunking, retrieval,
 generation); their report is in [experiments/open_data/](experiments/open_data/README.md).
 
+## Evaluation design 02 (two tracks, evidence loss, attribution, decisions)
+
+[docs/evaluation_design_02.md](docs/evaluation_design_02.md) is a design for evaluating patient-level
+retrieval and evidence-grounded RAG. [docs/evaluation_design_02_as_built.md](docs/evaluation_design_02_as_built.md)
+maps each of its sections to the code, the command, the output file and its status
+(EXECUTED, TOOLING ONLY or NOT EXECUTED with the reason).
+
+```bash
+make protocol-check      # metric dictionary, attribution challenge set, scenario specification
+make protocol-report     # both tracks -> experiments/evaluation_design_02/
+make protocol-select SUITE=smoke   # evidence-completeness check before model selection
+```
+
+The committed package is in [experiments/evaluation_design_02/](experiments/evaluation_design_02/report.md).
+It ran offline on **fabricated** patient fixtures and the **synthetic** enterprise corpus, with no
+language model, no neural model and no reviewer. Its labels and thresholds are proposed and
+unreviewed, both decisions are Hold and both memos are unsigned. It is not evidence about INSPECT.
+
 ## Document-corpus platform (enterprise extension)
 
 `backend/app/corpus` and the `/v1` API extend the case-retrieval application into a tenant-aware RAG
@@ -194,6 +212,7 @@ make experiments     # before/after experiments -> experiments/enterprise/
 make test         # unit, integration, security and data-leakage tests (hermetic, synthetic data)
 make test-neural  # real embedding models, when PyTorch and weights are available
 make lint         # ruff, mypy, eslint, tsc
+make verify       # ruff, mypy, all hermetic tests, security gates and the evaluation-protocol self-checks
 make e2e          # Playwright against the live API (after make e2e-prepare)
 ```
 
