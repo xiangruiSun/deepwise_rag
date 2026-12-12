@@ -181,8 +181,11 @@ def guarded_suite_selection(experiment_dir: Path, suite_id: str, max_latency_rat
                      "p95_latency_ms": s.get("p95_latency_ms"), "gates": s.get("gates", {}),
                      "faithfulness": s.get("faithfulness"), "recipe_id": s.get("recipe_id"),
                      "generates": s.get("generation") is not None})
-        per_query[s["experiment_id"]] = {r["query_id"]: r["metrics"].get("ndcg@10") for r in rows
-                                         if r.get("applicable", True) and r.get("has_judgments")}
+        # a query the recipe does not apply to, or without judgments, was run and has NO score:
+        # it stays in the map as undefined, so the exclusion is counted under its real reason
+        per_query[s["experiment_id"]] = {
+            r["query_id"]: (r["metrics"].get("ndcg@10") if r.get("applicable", True) and r.get("has_judgments")
+                            else None) for r in rows}
     if baseline_id not in per_query:
         return {"status": HOLD, "selected": None, "held": [baseline_id], "evidence": {}, "selection": None,
                 "scope": None, "suite_id": suite_id, "data_kind": suite.get("data_kind"), "runs_not_completed": not_completed,

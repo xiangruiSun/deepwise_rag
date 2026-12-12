@@ -87,6 +87,7 @@ def test_queries_a_run_could_not_score_stay_in_the_assigned_count(suite_dir: Pat
     comp = result["evidence"][baseline]["completeness"]
     assert comp["assigned"] == result["n_assigned_queries"] > comp["paired"]      # one query has no judgments
     assert comp["excluded"] == comp["assigned"] - comp["paired"] == sum(comp["excluded_by_reason"].values())
+    assert set(comp["excluded_by_reason"]) == {"undefined_in_both"}     # it was run; it has no judgments
 
 
 def test_a_run_that_did_not_complete_is_named_and_holds_the_selection(suite_dir: Path, tmp_path: Path) -> None:
