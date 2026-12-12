@@ -1,0 +1,48 @@
+{
+ "created_at": "2026-12-12T16:44:48+00:00",
+ "evidence_level": "fabricated_fixture",
+ "git_commit": "afff4c121aeab26b01d06d478728fcc768898c1f",
+ "hardware": {
+  "machine": "x86_64",
+  "platform": "Linux-6.18.44-fc-v1607-x86_64-with-glibc2.39",
+  "python": "3.11.18"
+ },
+ "index_versions": {
+  "backend": "in-process exact kNN"
+ },
+ "manifest_hash": "d5f5f814377f2a27",
+ "missing_versions": [],
+ "notes": "fabricated cohort generated in a temporary directory; nothing from it is stored in the repository",
+ "run_id": "evaluation-design-02-patient",
+ "seeds": {
+  "bootstrap": 13,
+  "cohort": 20240607
+ },
+ "semconv": {
+  "attributes_used": [
+   "gen_ai.operation.name",
+   "gen_ai.provider.name",
+   "gen_ai.request.model",
+   "gen_ai.usage.input_tokens",
+   "gen_ai.usage.output_tokens",
+   "gen_ai.data_source.id"
+  ],
+  "conventions": "opentelemetry-semantic-conventions (GenAI attributes, status: development)",
+  "pinned_version": "0.67b1"
+ },
+ "source_snapshot": "519f8e9069a09160aa92f93107209118c1ee3aed1c0e3d28e8e5e6d6f2bc23bc",
+ "track": "patient",
+ "versions": {
+  "corpus": "519f8e9069a09160aa92f93107209118c1ee3aed1c0e3d28e8e5e6d6f2bc23bc",
+  "dataset": "2e049415d0ef8815",
+  "evaluator": "evaluation-design-02/protocol-v1",
+  "model": "extractive:extractive-evidence-v1",
+  "parser": "claim-splitter-v1",
+  "policy": "protocol-v1",
+  "prompt": "not applicable: the extractive generator has no prompt",
+  "retriever": "hybrid_rrf_hashing",
+  "rubric": "statement-support-rubric-v1",
+  "tool_contract": "not applicable: no tools"
+ },
+ "working_tree": "clean"
+}

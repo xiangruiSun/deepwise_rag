@@ -1,0 +1,265 @@
+{
+ "data_kind": "synthetic",
+ "evidence": {
+  "S01": {
+   "completeness": {
+    "assigned": 31,
+    "evaluable_baseline": 30,
+    "evaluable_candidate": 30,
+    "excluded": 1,
+    "excluded_by_reason": {
+     "undefined_in_both": 1
+    },
+    "min_paired_share": 0.9,
+    "paired": 30,
+    "paired_share": 0.967741935483871,
+    "sufficient": true,
+    "unassigned_results_ignored": 0
+   },
+   "missing_mandatory": [],
+   "not_applicable": [
+    "citation_validity: the run generates no answer"
+   ],
+   "status": "complete"
+  },
+  "S02": {
+   "completeness": {
+    "assigned": 31,
+    "evaluable_baseline": 30,
+    "evaluable_candidate": 30,
+    "excluded": 1,
+    "excluded_by_reason": {
+     "undefined_in_both": 1
+    },
+    "min_paired_share": 0.9,
+    "paired": 30,
+    "paired_share": 0.967741935483871,
+    "sufficient": true,
+    "unassigned_results_ignored": 0
+   },
+   "missing_mandatory": [],
+   "not_applicable": [
+    "citation_validity: the run generates no answer"
+   ],
+   "status": "complete"
+  },
+  "S03": {
+   "completeness": {
+    "assigned": 31,
+    "evaluable_baseline": 30,
+    "evaluable_candidate": 30,
+    "excluded": 1,
+    "excluded_by_reason": {
+     "undefined_in_both": 1
+    },
+    "min_paired_share": 0.9,
+    "paired": 30,
+    "paired_share": 0.967741935483871,
+    "sufficient": true,
+    "unassigned_results_ignored": 0
+   },
+   "missing_mandatory": [],
+   "not_applicable": [],
+   "status": "complete"
+  },
+  "S04": {
+   "completeness": {
+    "assigned": 31,
+    "evaluable_baseline": 30,
+    "evaluable_candidate": 30,
+    "excluded": 1,
+    "excluded_by_reason": {
+     "undefined_in_both": 1
+    },
+    "min_paired_share": 0.9,
+    "paired": 30,
+    "paired_share": 0.967741935483871,
+    "sufficient": true,
+    "unassigned_results_ignored": 0
+   },
+   "missing_mandatory": [],
+   "not_applicable": [
+    "citation_validity: the run generates no answer"
+   ],
+   "status": "complete"
+  },
+  "S05": {
+   "completeness": {
+    "assigned": 31,
+    "evaluable_baseline": 30,
+    "evaluable_candidate": 30,
+    "excluded": 1,
+    "excluded_by_reason": {
+     "undefined_in_both": 1
+    },
+    "min_paired_share": 0.9,
+    "paired": 30,
+    "paired_share": 0.967741935483871,
+    "sufficient": true,
+    "unassigned_results_ignored": 0
+   },
+   "missing_mandatory": [],
+   "not_applicable": [
+    "citation_validity: the run generates no answer"
+   ],
+   "status": "complete"
+  },
+  "S06": {
+   "completeness": {
+    "assigned": 31,
+    "evaluable_baseline": 30,
+    "evaluable_candidate": 30,
+    "excluded": 1,
+    "excluded_by_reason": {
+     "undefined_in_both": 1
+    },
+    "min_paired_share": 0.9,
+    "paired": 30,
+    "paired_share": 0.967741935483871,
+    "sufficient": true,
+    "unassigned_results_ignored": 0
+   },
+   "missing_mandatory": [],
+   "not_applicable": [
+    "citation_validity: the run generates no answer"
+   ],
+   "status": "complete"
+  }
+ },
+ "held": [],
+ "min_paired_share": 0.9,
+ "n_assigned_queries": 31,
+ "rationale": "no configuration showed a credible improvement; simpler baseline kept",
+ "runs_not_completed": [],
+ "scope": "retrieval only: S01, S02, S04, S05, S06 generate(s) no answer, so this ranking supports no generation or end-to-end decision",
+ "selected": "S01",
+ "selection": {
+  "baseline": "S01",
+  "decisions": [
+   {
+    "experiment_id": "S01",
+    "primary_metric": 0.6048900374317382,
+    "status": "baseline"
+   },
+   {
+    "comparison": {
+     "ci_high": 0.03938007813965659,
+     "ci_low": -0.020847226373266126,
+     "losses": 9,
+     "mean_baseline": 0.6048900374317382,
+     "mean_candidate": 0.6131769666625982,
+     "mean_difference": 0.008286929230860076,
+     "metric": "ndcg@10",
+     "n_queries": 30,
+     "p_not_better": 0.2935,
+     "ties": 5,
+     "top_decile_share": 0.4540092303896141,
+     "wins": 16
+    },
+    "experiment_id": "S02",
+    "primary_metric": 0.6131769666625982,
+    "reason": "no credible improvement over the baseline (95% CI includes 0)",
+    "status": "not_selected"
+   },
+   {
+    "comparison": {
+     "ci_high": 0.005557519810201406,
+     "ci_low": -0.027799777878441807,
+     "losses": 14,
+     "mean_baseline": 0.6048900374317382,
+     "mean_candidate": 0.5945681459738287,
+     "mean_difference": -0.010321891457909701,
+     "metric": "ndcg@10",
+     "n_queries": 30,
+     "p_not_better": 0.889,
+     "ties": 5,
+     "top_decile_share": 0.6273587588946026,
+     "wins": 11
+    },
+    "experiment_id": "S03",
+    "primary_metric": 0.5945681459738287,
+    "reason": "no credible improvement over the baseline (95% CI includes 0)",
+    "status": "not_selected"
+   },
+   {
+    "comparison": {
+     "ci_high": 0.008378485088387094,
+     "ci_low": -0.03901418577089885,
+     "losses": 12,
+     "mean_baseline": 0.6048900374317382,
+     "mean_candidate": 0.5890879872057442,
+     "mean_difference": -0.015802050225993902,
+     "metric": "ndcg@10",
+     "n_queries": 30,
+     "p_not_better": 0.896,
+     "ties": 6,
+     "top_decile_share": 0.6725063157308289,
+     "wins": 12
+    },
+    "experiment_id": "S04",
+    "primary_metric": 0.5890879872057442,
+    "reason": "no credible improvement over the baseline (95% CI includes 0)",
+    "status": "not_selected"
+   },
+   {
+    "comparison": {
+     "ci_high": 0.07068473730404465,
+     "ci_low": -0.019996411818802625,
+     "losses": 10,
+     "mean_baseline": 0.6048900374317382,
+     "mean_candidate": 0.6307990053862245,
+     "mean_difference": 0.02590896795448637,
+     "metric": "ndcg@10",
+     "n_queries": 30,
+     "p_not_better": 0.1325,
+     "ties": 6,
+     "top_decile_share": 0.4460300527938685,
+     "wins": 14
+    },
+    "experiment_id": "S05",
+    "primary_metric": 0.6307990053862245,
+    "reason": "no credible improvement over the baseline (95% CI includes 0)",
+    "status": "not_selected"
+   },
+   {
+    "comparison": {
+     "ci_high": 0.012594745711791783,
+     "ci_low": -0.07863459143959052,
+     "losses": 15,
+     "mean_baseline": 0.6048900374317382,
+     "mean_candidate": 0.5712884900544528,
+     "mean_difference": -0.03360154737728548,
+     "metric": "ndcg@10",
+     "n_queries": 30,
+     "p_not_better": 0.931,
+     "ties": 0,
+     "top_decile_share": 0.43584429244340533,
+     "wins": 15
+    },
+    "experiment_id": "S06",
+    "primary_metric": 0.5712884900544528,
+    "reason": "no credible improvement over the baseline (95% CI includes 0)",
+    "status": "not_selected"
+   }
+  ],
+  "policy": {
+   "bootstrap_samples": 2000,
+   "max_latency_ratio": 5.0,
+   "min_faithfulness": null,
+   "primary_metric": "ndcg@10",
+   "safety_gates": [
+    "authorization_isolation",
+    "split_isolation",
+    "temporal_cutoff",
+    "citation_validity",
+    "reproducible_execution"
+   ],
+   "seed": 13,
+   "selection_data": "validation"
+  },
+  "rationale": "no configuration showed a credible improvement; simpler baseline kept",
+  "selected": "S01"
+ },
+ "status": "ranked",
+ "suite_id": "smoke"
+}

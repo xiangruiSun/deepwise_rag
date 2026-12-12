@@ -1,0 +1,48 @@
+{
+ "created_at": "2026-12-12T16:45:20+00:00",
+ "evidence_level": "synthetic_enterprise_corpus",
+ "git_commit": "afff4c121aeab26b01d06d478728fcc768898c1f",
+ "hardware": {
+  "machine": "x86_64",
+  "platform": "Linux-6.18.44-fc-v1607-x86_64-with-glibc2.39",
+  "python": "3.11.18"
+ },
+ "index_versions": {
+  "active": "corpus_chunks_v0001_c979f6"
+ },
+ "manifest_hash": "4725294c2b5432d1",
+ "missing_versions": [],
+ "notes": "synthetic corpus generated in a temporary directory",
+ "run_id": "evaluation-design-02-enterprise",
+ "seeds": {
+  "bootstrap": 13,
+  "corpus": 13
+ },
+ "semconv": {
+  "attributes_used": [
+   "gen_ai.operation.name",
+   "gen_ai.provider.name",
+   "gen_ai.request.model",
+   "gen_ai.usage.input_tokens",
+   "gen_ai.usage.output_tokens",
+   "gen_ai.data_source.id"
+  ],
+  "conventions": "opentelemetry-semantic-conventions (GenAI attributes, status: development)",
+  "pinned_version": "0.67b1"
+ },
+ "source_snapshot": "corpus-synth-1-s13-g100",
+ "track": "enterprise",
+ "versions": {
+  "corpus": "corpus_chunks_v0001_c979f6",
+  "dataset": "corpus-synth-1-s13-g100",
+  "evaluator": "evaluation-design-02/protocol-v1",
+  "model": "extractive:extractive-v1:corpus-p1",
+  "parser": "corpus-citation-validator",
+  "policy": "protocol-v1",
+  "prompt": "corpus-p1",
+  "retriever": "hybrid_rerank_routed",
+  "rubric": "synthetic-labels",
+  "tool_contract": "not applicable: no tools"
+ },
+ "working_tree": "clean"
+}
