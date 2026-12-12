@@ -291,3 +291,73 @@ def reliability_table(predictions: Iterable[tuple[float, bool]], bands: int = 5)
                       "mean_confidence": sum(p for p, _ in members) / len(members) if members else None,
                       "observed_frequency": sum(1 for _, y in members if y) / len(members) if members else None})
     return table
+
+
+# --------------------------------------------------------------------------- #
+# Pairwise reviews and the cost of evaluation (design section 11, "Evaluators")
+# --------------------------------------------------------------------------- #
+PAIRWISE_OUTCOMES = ("A", "B", "tie", "both_unacceptable")
+
+
+def pairwise_review(comparisons: Iterable[dict[str, Any]]) -> dict[str, Any]:
+    """Summarise pairwise reviews of two systems.
+
+    ``comparisons``: ``{"item", "preference", "preference_swapped", "a_fails", "b_fails"}``.
+    ``preference`` is one of A | B | tie | both_unacceptable; ``preference_swapped`` is the same
+    reviewer's verdict with the presentation order reversed, already mapped back to A/B (omit
+    when the comparison was not repeated).  ``a_fails`` / ``b_fails``: the answer fails an
+    ABSOLUTE requirement (a critical error, an unsupported statement).
+
+    * a comparison whose repeated verdict differs is UNSTABLE: it is counted and excluded from
+      the preference counts (repeat it instead);
+    * a preference win cannot override an absolute failure: a preferred answer that fails is
+      recorded as ``preferred_but_failing`` and gives no win."""
+    counts = dict.fromkeys(PAIRWISE_OUTCOMES, 0)
+    unstable: list[str] = []
+    overridden: list[str] = []
+    n = 0
+    for row in comparisons:
+        n += 1
+        preference = row["preference"]
+        if preference not in PAIRWISE_OUTCOMES:
+            raise ValueError(f"preference must be one of {PAIRWISE_OUTCOMES}, got '{preference}'")
+        if row.get("preference_swapped") is not None and row["preference_swapped"] != preference:
+            unstable.append(str(row["item"]))
+            continue
+        a_fails, b_fails = bool(row.get("a_fails")), bool(row.get("b_fails"))
+        if a_fails and b_fails:
+            preference = "both_unacceptable"
+        elif (preference == "A" and a_fails) or (preference == "B" and b_fails):
+            overridden.append(str(row["item"]))
+            preference = "B" if preference == "A" and not b_fails else "A" if preference == "B" and not a_fails \
+                else "both_unacceptable"
+        elif preference == "tie" and (a_fails or b_fails):
+            overridden.append(str(row["item"]))
+            preference = "B" if a_fails else "A"
+        counts[preference] += 1
+    stable = n - len(unstable)
+    return {"n_comparisons": n, "n_stable": stable, "unstable": unstable, "counts": counts,
+            "preferred_but_failing": overridden,
+            "win_rate_a": counts["A"] / stable if stable else None, "win_rate_b": counts["B"] / stable if stable else None,
+            "both_unacceptable_share": counts["both_unacceptable"] / stable if stable else None}
+
+
+def evaluation_cost(grader_tokens: int, review_minutes: float, replay_seconds: float, storage_bytes: int,
+                    completion_lag_seconds: float | None, confirmed_defects: int,
+                    token_price_per_million: float | None = None, reviewer_rate_per_hour: float | None = None,
+                    ) -> dict[str, Any]:
+    """The evaluation budget, reported separately from the product's cost.
+
+    Prices are optional and are DECLARED inputs, never measured here: without them the cost in
+    currency is ``None`` and only the measured quantities are reported.  Cost per confirmed
+    defect is undefined (``None``) when no defect was confirmed — not zero."""
+    currency = None
+    if token_price_per_million is not None and reviewer_rate_per_hour is not None:
+        currency = grader_tokens / 1e6 * token_price_per_million + review_minutes / 60.0 * reviewer_rate_per_hour
+    return {"grader_tokens": grader_tokens, "review_minutes": review_minutes, "replay_seconds": replay_seconds,
+            "storage_bytes": storage_bytes, "completion_lag_seconds": completion_lag_seconds,
+            "confirmed_defects": confirmed_defects, "cost_in_currency": currency,
+            "prices_declared": currency is not None,
+            "cost_per_confirmed_defect": (currency / confirmed_defects
+                                          if currency is not None and confirmed_defects else None),
+            "replay_seconds_per_confirmed_defect": replay_seconds / confirmed_defects if confirmed_defects else None}

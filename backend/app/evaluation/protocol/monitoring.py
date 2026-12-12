@@ -89,6 +89,171 @@ def grading_queue_reconciliation(expected: int, enqueued: int, completed: int, r
             "reconciled": expected == enqueued and enqueued == completed + sum(failures.values())}
 
 
+JOB_STATES = ("enqueued", "running", "completed", "failed", "reviewed")
+
+
+@dataclass
+class GradingJob:
+    job_id: str
+    event_id: str
+    cohort: str                     # the historical cohort (e.g. the day) the graded event belongs to
+    enqueued_at: float
+    state: str = "enqueued"
+    completed_at: float | None = None
+    failure_reason: str | None = None
+    verdict: str | None = None
+    revisions: int = 0              # how often a later grade replaced an earlier one
+
+
+class GradingQueue:
+    """The separate grading queue: eligible sampled evidence goes in, grades come out later.
+
+    It stores job state, completion time and failure reason; reports queue age and scoring
+    delay independently of user latency; and lets a LATE grade revise the cohort the event
+    belongs to (not the day the grade arrived).  A grader failure is an evaluation failure and
+    is counted as such, never as a product failure."""
+
+    def __init__(self) -> None:
+        self.jobs: dict[str, GradingJob] = {}
+
+    def enqueue(self, event_id: str, cohort: str, at: float) -> GradingJob:
+        job = GradingJob(f"job:{event_id}", event_id, cohort, at)
+        if job.job_id in self.jobs:
+            raise ValueError(f"event {event_id} is already enqueued: an ambiguous join is rejected")
+        self.jobs[job.job_id] = job
+        return job
+
+    def complete(self, event_id: str, verdict: str, at: float) -> GradingJob:
+        job = self.jobs[f"job:{event_id}"]
+        if at < job.enqueued_at:
+            raise ValueError("a grade cannot be completed before it was enqueued")
+        if job.verdict is not None and job.verdict != verdict:
+            job.revisions += 1
+        job.state, job.verdict, job.completed_at, job.failure_reason = "completed", verdict, at, None
+        return job
+
+    def fail(self, event_id: str, reason: str, at: float) -> GradingJob:
+        job = self.jobs[f"job:{event_id}"]
+        job.state, job.failure_reason, job.completed_at = "failed", reason, at
+        return job
+
+    def review(self, event_id: str) -> GradingJob:
+        job = self.jobs[f"job:{event_id}"]
+        if job.state != "completed":
+            raise ValueError("only a completed grade can be reviewed")
+        job.state = "reviewed"
+        return job
+
+    def report(self, expected: int, now: float) -> dict[str, Any]:
+        """Expected, enqueued, completed and reviewed counts; queue age of the open jobs; p95
+        scoring delay of the finished ones; failures by reason; the measure per cohort."""
+        jobs = list(self.jobs.values())
+        done = [j for j in jobs if j.state in ("completed", "reviewed")]
+        failed = [j for j in jobs if j.state == "failed"]
+        open_jobs = [j for j in jobs if j.state in ("enqueued", "running")]
+        delays = sorted(j.completed_at - j.enqueued_at for j in done if j.completed_at is not None)
+        ages = sorted(now - j.enqueued_at for j in open_jobs)
+        cohorts: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+        for job in jobs:
+            cohorts[job.cohort]["jobs"] += 1
+            if job.state in ("completed", "reviewed"):
+                cohorts[job.cohort]["graded"] += 1
+                cohorts[job.cohort][f"verdict:{job.verdict}"] += 1
+            cohorts[job.cohort]["revised"] += int(job.revisions > 0)
+        return {
+            **grading_queue_reconciliation(expected, len(jobs), len(done), sum(1 for j in jobs if j.state == "reviewed"),
+                                           dict(Counter(str(j.failure_reason) for j in failed))),
+            "states": dict(sorted(Counter(j.state for j in jobs).items())),
+            "queue_age_max": ages[-1] if ages else None,
+            "queue_age_p95": ages[min(len(ages) - 1, int(0.95 * len(ages)))] if ages else None,
+            "scoring_delay_p95": delays[min(len(delays) - 1, int(0.95 * len(delays)))] if delays else None,
+            "late_grade_revisions": sum(j.revisions for j in jobs),
+            "by_cohort": {c: dict(v) for c, v in sorted(cohorts.items())},
+        }
+
+
+# --------------------------------------------------------------------------- #
+# Randomized experiment plan (tooling; no traffic exists to run one)
+# --------------------------------------------------------------------------- #
+PLAN_FIELDS = ("allocation", "primary_endpoint", "minimum_useful_effect", "planned_sample", "duration",
+               "stopping_rules", "guardrails", "randomization_unit")
+
+
+@dataclass
+class ExperimentPlan:
+    """Everything that must be declared BEFORE a randomized A/B study.  ``allocation`` maps an
+    arm to its share; ``randomization_unit`` is the researcher or research team (a unit is
+    never split across arms)."""
+
+    name: str
+    allocation: dict[str, float] = field(default_factory=dict)
+    primary_endpoint: str = ""
+    minimum_useful_effect: float | None = None
+    planned_sample: int | None = None
+    duration: str = ""
+    stopping_rules: tuple[str, ...] = ()
+    guardrails: tuple[str, ...] = ()
+    randomization_unit: str = ""
+    approved_for_research_study: bool = False
+    task_source: str = ""           # "synthetic" | "approved_research_tasks"
+    seed: int = 13
+
+    def problems(self) -> list[str]:
+        out = [f"'{name}' is not declared" for name in PLAN_FIELDS if not getattr(self, name)]
+        if self.allocation and abs(sum(self.allocation.values()) - 1.0) > 1e-9:
+            out.append("allocation shares do not sum to 1")
+        if not self.approved_for_research_study:
+            out.append("the study is not approved for research: do not run it")
+        if self.task_source not in ("synthetic", "approved_research_tasks"):
+            out.append("tasks must be synthetic or approved research tasks; patient care stays outside the study")
+        return out
+
+    def assign(self, unit: str) -> str:
+        """Deterministic arm of one randomization unit."""
+        draw = random.Random(f"{self.seed}:{self.name}:{unit}").random()
+        cumulative = 0.0
+        for arm, share in sorted(self.allocation.items()):
+            cumulative += share
+            if draw < cumulative:
+                return arm
+        return sorted(self.allocation)[-1]
+
+
+def allocation_balance(plan: ExperimentPlan, observed: dict[str, int], threshold: float = 3.841) -> dict[str, Any]:
+    """Sample-ratio check: observed units per arm against the declared allocation (Pearson
+    chi-square; the default threshold is the 5% critical value for one degree of freedom and
+    must be replaced for more than two arms).  A mismatch invalidates the comparison."""
+    n = sum(observed.values())
+    expected = {arm: share * n for arm, share in plan.allocation.items()}
+    unknown = sorted(set(observed) - set(plan.allocation))
+    chi = sum((observed.get(arm, 0) - e) ** 2 / e for arm, e in expected.items() if e > 0)
+    return {"n_units": n, "observed": dict(sorted(observed.items())), "expected": expected, "chi_square": chi,
+            "threshold": threshold, "degrees_of_freedom": max(len(plan.allocation) - 1, 0),
+            "arms_not_in_plan": unknown, "balanced": chi <= threshold and not unknown and n > 0}
+
+
+def analyze_by_assigned_group(plan: ExperimentPlan, units: Iterable[dict[str, Any]]) -> dict[str, Any]:
+    """Intention-to-treat summary.  ``units``: ``{"unit", "exposed_arm", "completed": bool}``.
+    Every unit is analysed in the arm the plan ASSIGNED, whatever it was exposed to; crossovers
+    are counted.  Canary exposure alone does not establish causality: without the plan's
+    randomization this function must not be used."""
+    problems = plan.problems()
+    rows = list(units)
+    arms: dict[str, dict[str, int]] = {arm: {"n": 0, "completed": 0, "crossovers": 0} for arm in plan.allocation}
+    for row in rows:
+        arm = plan.assign(str(row["unit"]))
+        arms[arm]["n"] += 1
+        arms[arm]["completed"] += int(bool(row.get("completed")))
+        arms[arm]["crossovers"] += int(row.get("exposed_arm") not in (None, arm))
+    rates = {arm: (v["completed"] / v["n"] if v["n"] else None) for arm, v in arms.items()}
+    balance = allocation_balance(plan, {arm: v["n"] for arm, v in arms.items()})
+    return {"plan_problems": problems, "arms": arms, "completion_rate": rates, "allocation_balance": balance,
+            "n_units": len(rows), "planned_sample": plan.planned_sample,
+            "sample_reached": plan.planned_sample is not None and len(rows) >= plan.planned_sample,
+            "interpretable": not problems and balance["balanced"]
+            and plan.planned_sample is not None and len(rows) >= plan.planned_sample}
+
+
 # --------------------------------------------------------------------------- #
 # Drift
 # --------------------------------------------------------------------------- #

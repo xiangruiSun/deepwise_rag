@@ -521,6 +521,72 @@ def propagation_suite(runtime: Any, tenant: str = "tenant-000") -> dict[str, Any
     }
 
 
+def concurrent_updates(runtime: Any, tenant: str = "tenant-000") -> dict[str, Any]:
+    """Competing changes to ONE record that are committed before any of them is processed.
+
+    * two revisions committed in order            -> the later revision is what callers see;
+    * two revisions committed OUT of order         -> the later revision still wins (the older
+      event must not overwrite it);
+    * a revision racing a deletion (delete is later) -> the record is inaccessible;
+    * a deletion racing a LATER revision (re-publication) -> the later revision is visible.
+
+    "What callers see" is checked on the canonical row and on the text a retrieval returns
+    (each revision carries its own marker word), for the same query and a paraphrase."""
+    from app.db.models import CorpusDocument
+
+    processor, publish_event, make_document = event_tools(runtime)
+    auth = AuthContext(tenant, "protocol", frozenset({"public"}))
+    plans: tuple[tuple[str, tuple[tuple[int, str], ...], int | None], ...] = (
+        # (name, events in COMMIT order as (version, kind), version expected to be visible or None)
+        ("two_revisions_in_order", ((2, "revise"), (3, "revise")), 3),
+        ("two_revisions_out_of_order", ((3, "revise"), (2, "revise")), 3),
+        ("revision_then_later_deletion", ((2, "revise"), (3, "delete")), None),
+        ("later_deletion_committed_before_older_revision", ((3, "delete"), (2, "revise")), None),
+        ("deletion_then_later_revision", ((2, "delete"), (3, "revise")), 3),
+    )
+    animals = ("quokka", "axolotl", "gharial", "markhor", "tarsier")
+    rows: list[dict[str, Any]] = []
+    for index, (name, events, expected) in enumerate(plans):
+        word = animals[index]
+        base = f"{word.capitalize()} heparin bridging schedule sigma was documented."
+        record_id = f"REP-CONC-{index + 1:02d}"
+        first = make_document(tenant, record_id, 1, base, acl=["public"])
+        publish_event(first)
+        processor.process_batch()
+        for version, kind in events:
+            body = "" if kind == "delete" else f"{base} Revision marker rev{version}."
+            publish_event(make_document(tenant, record_id, version, body, acl=["public"],
+                                        **({"deleted": True} if kind == "delete" else {})))
+        started = time.perf_counter()
+        report = processor.process_batch()
+        elapsed = (time.perf_counter() - started) * 1000.0
+        with runtime.session_factory() as session:
+            row = session.get(CorpusDocument, first.document_id)
+            canonical = {"version": row.document_version if row else None,
+                         "deleted": bool(row.is_deleted) if row else None}
+        seen: dict[str, list[int]] = {}
+        for probe, query in (("same_query", f"{word} heparin bridging schedule sigma"),
+                             ("paraphrase", f"sigma schedule for {word} heparin bridging")):
+            chunks = [c for c in runtime.service.retrieve(auth, QueryRequest(query=query)).chunks
+                      if c.document_id == first.document_id]
+            # revision 1 carries no marker; every later revision names itself
+            seen[probe] = sorted({int(m) for c in chunks for m in re.findall(r"rev(\d+)", c.text)}
+                                 | ({1} if any("Revision marker" not in c.text for c in chunks) else set()))
+        if expected is None:
+            correct = canonical["deleted"] is True and not any(seen.values())
+        else:
+            correct = (canonical["version"] == expected and canonical["deleted"] is False
+                       and all(v == [expected] for v in seen.values()))
+        rows.append({"case": name, "commit_order": [f"v{v}:{k}" for v, k in events],
+                     "expected_visible_version": expected, "canonical_state": canonical,
+                     "revisions_visible_by_probe": seen, "processor_outcomes": report.get("outcomes"),
+                     "final_state_is_the_latest_version": correct, "processing_ms": round(elapsed, 1)})
+    return {"n_cases": len(rows), "correct": sum(1 for r in rows if r["final_state_is_the_latest_version"]),
+            "rows": rows,
+            "note": "events are committed first and processed in ONE batch of ONE in-process worker: this checks "
+                    "the ordering rule of the code path, not competing workers or replicas"}
+
+
 def corpus_reconciliation(runtime: Any) -> dict[str, Any]:
     """Canonical registry against the active index, plus the platform's own consistency check."""
     from sqlalchemy import func, select

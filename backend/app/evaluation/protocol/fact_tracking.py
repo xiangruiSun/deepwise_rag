@@ -220,21 +220,6 @@ def position_sweep(decisive: ContextItemView, others: list[ContextItemView],
             "n_other_items": len(others)}
 
 
-def distractor_sweep(decisive: list[ContextItemView], distractors: list[ContextItemView], volumes: tuple[int, ...],
-                     answer_fn: Callable[[list[ContextItemView]], bool]) -> dict[str, Any]:
-    """Vary ONLY the number of distractor items; the decisive evidence and its position stay fixed."""
-    rows = []
-    for volume in volumes:
-        if volume > len(distractors):
-            rows.append({"distractors": volume, "status": "not_run", "reason": "not enough distractor items"})
-            continue
-        context = [*decisive, *distractors[:volume]]
-        rows.append({"distractors": volume, "status": "run", "correct": bool(answer_fn(context)),
-                     "tokens": sum(i.tokens for i in context)})
-    run = [r for r in rows if r["status"] == "run"]
-    return {"rows": rows, "stable": len({r["correct"] for r in run}) <= 1}
-
-
 # --------------------------------------------------------------------------- #
 # Controlled replays (diagnostic upper bounds; never merged with the end-to-end result)
 # --------------------------------------------------------------------------- #

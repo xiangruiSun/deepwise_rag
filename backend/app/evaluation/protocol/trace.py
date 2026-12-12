@@ -64,9 +64,12 @@ ENTERPRISE_STAGES: tuple[tuple[str, bool], ...] = (
 STAGES_SKIPPED_BY_ABSTENTION = ("query_representation", "query_planning", "case_ranking", "bundle_selection",
                                 "generation", "validation")
 
-# Common event contract (design section 11).  Every span/event must carry these.
+# Common event contract (design section 11).  Every span/event must carry these; the span id
+# is the event id.  ``error_class`` is required when the outcome is an error; usage and
+# evidence references may legitimately be empty (a stage without tokens or evidence).
 REQUIRED_FIELDS = ("event_type", "component", "occurred_at", "ingested_at", "outcome", "duration_ms",
-                   "trace_id", "span_id", "operation", "attempt", "task_id")
+                   "trace_id", "span_id", "operation", "operation_id", "attempt", "task_id",
+                   "sampling_probability")
 ID_FIELDS = ("event_id", "trace_id", "span_id", "parent_span_id", "operation_id", "attempt", "turn_id",
              "conversation_id", "task_id", "session_id")
 VERSION_FIELDS = ("model", "prompt", "retriever", "corpus", "tool_contract", "dataset", "evaluator", "parser",
@@ -298,6 +301,25 @@ def telemetry_quality(spans: list[Span], stages: tuple[tuple[str, bool], ...],
             for name in REQUIRED_FIELDS:
                 total += 1
                 present += int(row.get(name) not in (None, ""))
+            if span.outcome == "error":  # conditional field of the contract
+                total += 1
+                present += int(bool(span.error_class))
+    # ambiguous joins: one span id used twice, or one task recorded under several traces at the
+    # same attempt (which trace is THE trace of the task?)
+    span_ids = Counter(s.span_id for s in spans)
+    task_traces: dict[tuple[str, int], set[str]] = {}
+    for s in spans:
+        if s.operation == terminal_operation:
+            task_traces.setdefault((s.task_id, s.attempt), set()).add(s.trace_id)
+    ambiguous = ([{"span_id": i, "count": n} for i, n in sorted(span_ids.items()) if n > 1]
+                 + [{"task_id": t, "attempt": a, "traces": len(ts)} for (t, a), ts in sorted(task_traces.items())
+                    if len(ts) > 1])
+    attempts: dict[tuple[str, str], int] = {}
+    for s in spans:  # a logical operation = one operation of one trace, however often attempted
+        key = (s.trace_id, s.operation)
+        attempts[key] = max(attempts.get(key, 1), s.attempt)
+    logical = set(attempts)
+    retries = sum(n - 1 for n in attempts.values())
     terminal_tasks = {s.task_id for s in spans if s.operation == terminal_operation}
     assigned = list(assigned_task_ids) if assigned_task_ids is not None else sorted({s.task_id for s in spans})
     unreconciled = sorted(t for t in assigned if t not in terminal_tasks)
@@ -311,10 +333,108 @@ def telemetry_quality(spans: list[Span], stages: tuple[tuple[str, bool], ...],
         "abstained_traces": n_abstained,
         "orphan_spans": orphans,
         "duplicate_events": duplicates,
+        "ambiguous_joins": ambiguous,
+        "logical_operations": len(logical),
+        "retries": retries,
+        "retries_per_logical_operation": (retries / len(logical)) if logical else None,
         "schema_completeness": present / total if total else None,
         "ingestion_delay_ms_p95": delays[min(len(delays) - 1, int(0.95 * len(delays)))] if delays else None,
-        "reconstructable": not missing and not orphans and not duplicates and not unreconciled,
+        "reconstructable": not missing and not orphans and not duplicates and not unreconciled and not ambiguous,
     }
+
+
+def _percentile(values: list[float], q: float) -> float | None:
+    """Nearest-rank percentile of a sorted list."""
+    return values[min(len(values) - 1, max(0, int(q * len(values) + 0.999999) - 1))] if values else None
+
+
+def operations_summary(spans: list[Span], terminal_operation: str = "delivery") -> dict[str, Any]:
+    """Single-request operations measures read from the traces (design section 11, operations).
+
+    One request = one trace; its end-to-end time is the duration of the terminal span.  These
+    are single-request numbers of an in-process run — never a throughput or saturation result.
+    A measure the system cannot produce is reported as ``None`` with the reason."""
+    terminal = [s for s in spans if s.operation == terminal_operation]
+    times = sorted(float(s.duration_ms) for s in terminal if s.duration_ms is not None)
+    traces = _group(spans)
+    errors = sum(1 for group in traces.values() if any(s.outcome == "error" for s in group))
+    tokens_in = sum(s.usage.get("input_tokens", 0.0) for s in spans)
+    tokens_out = sum(s.usage.get("output_tokens", 0.0) for s in spans)
+    return {
+        "n_requests": len(traces), "n_with_end_to_end_time": len(times),
+        "end_to_end_ms": {"p50": _percentile(times, 0.50), "p95": _percentile(times, 0.95),
+                          "p99": _percentile(times, 0.99)},
+        "requests_with_an_error_span": errors,
+        "abstained": sum(1 for s in terminal if s.outcome == "abstained"),
+        "tokens_in": tokens_in, "tokens_out": tokens_out,
+        "context_tokens_per_request": (tokens_in / len(traces)) if traces else None,
+        "not_measured": {
+            "time_to_first_token": "no streaming path was exercised",
+            "requests_and_tokens_per_second": "single requests in one process; no load was applied",
+            "queue_depth": "no queue exists in the in-process harness",
+            "timeouts_and_fallbacks": "no timeout or fallback path was triggered or instrumented",
+            "cost_per_request": "the extractive generators have no model cost; no price is declared",
+        },
+        "scope": "single requests, one process, one machine",
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Collection stage (design section 11, responsibility 2)
+# --------------------------------------------------------------------------- #
+SENSITIVE_ATTRIBUTE_KEYS = ("query", "query_text", "question", "text", "content", "patient_id", "case_id",
+                            "document_id", "record_id", "user", "user_id", "email")
+
+
+def collect(spans: list[Span], raw_identifiers: set[str] | None = None,
+            sensitive_keys: tuple[str, ...] = SENSITIVE_ATTRIBUTE_KEYS) -> dict[str, Any]:
+    """What a collector does before a span may leave the application: validate the required
+    fields, redact sensitive attributes, record the sampling decision and route.
+
+    * a span that lacks a required field is REJECTED (kept out of the approved stream, counted);
+    * an attribute whose key is sensitive, or whose value contains a raw identifier, is
+      replaced by ``"[redacted]"`` — the span itself is kept;
+    * an evidence reference that is not an opaque token (``kind:digest``) is treated as a raw
+      identifier and redacted.
+
+    Returns the approved spans (copies; the input is not modified) and the counts."""
+    raw = {r for r in (raw_identifiers or set()) if r}
+    approved: list[Span] = []
+    rejected: list[dict[str, Any]] = []
+    redacted_attributes = redacted_refs = 0
+    sampling: Counter[str] = Counter()
+    for span in spans:
+        row = span.as_dict()
+        missing = [name for name in REQUIRED_FIELDS if row.get(name) in (None, "")]
+        if span.outcome == "error" and not span.error_class:
+            missing.append("error_class")
+        if missing:
+            rejected.append({"span_id": span.span_id, "operation": span.operation, "missing": missing})
+            continue
+        attributes: dict[str, Any] = {}
+        for key, value in span.attributes.items():
+            text = value if isinstance(value, str) else json.dumps(value, default=str)
+            if key.rsplit(".", 1)[-1] in sensitive_keys or any(r in text for r in raw):
+                attributes[key] = "[redacted]"
+                redacted_attributes += 1
+            else:
+                attributes[key] = value
+        refs = []
+        for ref in span.evidence_refs:
+            kind, _, digest = ref.partition(":")
+            opaque = bool(kind) and len(digest) == 16 and all(c in "0123456789abcdef" for c in digest)
+            if not opaque or ref in raw:
+                refs.append("[redacted]")
+                redacted_refs += 1
+            else:
+                refs.append(ref)
+        sampling[f"{span.sampling_probability:g}"] += 1
+        approved.append(Span(**{**row, "attributes": attributes, "evidence_refs": refs,
+                                "events": list(span.events)}))
+    return {"approved": approved, "n_received": len(spans), "n_approved": len(approved), "n_rejected": len(rejected),
+            "rejected": rejected[:10], "redacted_attributes": redacted_attributes,
+            "redacted_evidence_references": redacted_refs,
+            "sampling_decisions": dict(sorted(sampling.items()))}
 
 
 def first_loss(spans: list[Span], token: str, stages: tuple[tuple[str, bool], ...]) -> dict[str, Any]:
