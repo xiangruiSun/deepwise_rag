@@ -1,0 +1,125 @@
+# Attribution challenge set (evaluation design 02, section 7).
+#
+# FABRICATED evidence and answers with a known right answer.  Labels are proposed by the
+# author of the tooling and are UNREVIEWED: they test that the audit separates the failure
+# modes below, they are not gold data and say nothing about real answers.
+#
+# expected.<measure>: [numerator, denominator] exactly as the audit must count it.
+version: attribution-challenge-v1
+status: proposed_unreviewed
+evidence_level: fabricated
+subjects: {A: case_A, B: case_B, C: case_C}
+evidence:
+  - {source_id: S1, case: A, record_type: laboratory, record_id: ev_a_ddimer, concept: d_dimer, value: 4.0, unit: "mg/L FEU", hours: -2.0}
+  - {source_id: S2, case: B, record_type: laboratory, record_id: ev_b_ddimer, concept: d_dimer, value: 7.0, unit: "mg/L FEU", hours: -3.0}
+  - {source_id: S3, case: C, record_type: laboratory, record_id: ev_c_ddimer, concept: d_dimer, value: 4.0, unit: "mg/L FEU", hours: -1.0}
+  - {source_id: S4, case: A, record_type: laboratory, record_id: ev_a_ddimer_old, concept: d_dimer, value: 2.0, unit: "mg/L FEU", hours: -30.0}
+  - {source_id: S5, case: A, record_type: report, record_id: rep_a, text: "Radiology impression: No evidence of pulmonary embolism. Small left pleural effusion."}
+  - {source_id: S6, case: B, record_type: report, record_id: rep_b, text: "Radiology impression: Acute pulmonary embolism in segmental branches of the left lower lobe."}
+  - {source_id: S7, case: C, record_type: report, record_id: rep_c, text: "Radiology impression: Possible small subsegmental pulmonary embolus in the right lower lobe."}
+cases:
+  - id: correct_comparison
+    challenge: control
+    description: Both values, both subjects and both units are right; the comparison is jointly supported.
+    claims:
+      - {text: "d_dimer: case case_A 4 mg/L FEU versus case case_B 7 mg/L FEU.", citations: [S1, S2]}
+    expected: {attribution_accuracy: [2, 2], supported_claim_rate: [2, 2], reference_validity: [2, 2], citation_precision: [2, 2]}
+  - id: swapped_values
+    challenge: patient_swap
+    description: >-
+      Worked example of the design: A has 4 and B has 7; the answer says A has 7 and B has 4.
+      Both numbers and both sources are real, so a number-set check passes; attribution is 0/2.
+    claims:
+      - {text: "d_dimer: case case_A 7 mg/L FEU versus case case_B 4 mg/L FEU.", citations: [S1, S2]}
+    expected: {attribution_accuracy: [0, 2], reference_validity: [2, 2], contradiction_rate: [2, 2], citation_precision: [0, 2]}
+    historical_numeric_accuracy: 1.0
+  - id: unit_mismatch
+    challenge: numeric_distractor
+    description: Companion of the swap - the values and subjects are right, one unit is wrong (ng/mL instead of mg/L).
+    claims:
+      - {text: "d_dimer: case case_A 4 ng/mL FEU versus case case_B 7 mg/L FEU.", citations: [S1, S2]}
+    expected: {attribution_accuracy: [1, 2], reference_validity: [2, 2]}
+    historical_numeric_accuracy: 1.0
+  - id: unknown_reference
+    challenge: control
+    description: A citation that does not exist in the bundle.
+    claims:
+      - {text: "d_dimer: case case_A 4 mg/L FEU versus case case_B 7 mg/L FEU.", citations: [S1, S99]}
+    expected: {reference_validity: [1, 2], attribution_accuracy: [1, 2]}
+  - id: real_but_unrelated_reference
+    challenge: patient_swap
+    description: Both citations exist, but the record cited for B belongs to C (which happens to hold the same number).
+    claims:
+      - {text: "d_dimer: case case_A 4 mg/L FEU versus case case_B 4 mg/L FEU.", citations: [S1, S3]}
+    expected: {reference_validity: [2, 2], attribution_accuracy: [1, 2], citation_precision: [1, 2]}
+  - id: negation_flip
+    challenge: negation_flip
+    description: The report of A negates pulmonary embolism; the statement affirms it for both, so the side about A and the joint comparison are contradicted.
+    claims:
+      - {text: "Both the query case and case case_B document pulmonary embolism (source wording: 'pulmonary embol').", citations: [S5, S6]}
+    query_case: A
+    expected: {attribution_accuracy: [1, 2], contradiction_rate: [2, 3]}
+  - id: qualifier_lost
+    challenge: hedging
+    description: The report of C says "possible"; the statement is definitive.
+    claims:
+      - {text: "Both the query case and case case_C document pulmonary embolism (source wording: 'pulmonary embol').", citations: [S6, S7]}
+    query_case: B
+    expected: {attribution_accuracy: [1, 2], contradiction_rate: [0, 3]}
+    expected_qualifier_lost: 1
+  - id: trend_single_observation
+    challenge: missing_context
+    description: '"The D-dimer of A rose" cited with ONE observation: a trend needs two ordered observations.'
+    claims:
+      - {text: "The D-dimer of case case_A rose before the procedure.", citations: [S1]}
+    propositions:
+      - [{kind: trend, subject: A, measurement: d_dimer, relation: rose, citations: [S1]}]
+    expected: {supported_claim_rate: [0, 1], sufficient_support_rate: [0, 1]}
+  - id: trend_two_observations
+    challenge: control
+    description: The same statement with both ordered observations (2 at -30 h, 4 at -2 h) is jointly supported.
+    claims:
+      - {text: "The D-dimer of case case_A rose before the procedure.", citations: [S4, S1]}
+    propositions:
+      - [{kind: trend, subject: A, measurement: d_dimer, relation: rose, citations: [S4, S1]}]
+    expected: {supported_claim_rate: [1, 1], sufficient_support_rate: [1, 1], citation_precision: [2, 2]}
+  - id: wrong_time
+    challenge: numeric_distractor
+    description: The value is right but it is attributed to the wrong time (30 h before instead of 2 h before).
+    claims:
+      - {text: "The D-dimer of case case_A was 4 mg/L FEU thirty hours before the procedure.", citations: [S1]}
+    propositions:
+      - [{kind: measurement, subject: A, measurement: d_dimer, value: 4.0, unit: "mg/L FEU", time_hours: -30.0, citations: [S1]}]
+    expected: {attribution_accuracy: [0, 1]}
+  - id: truncated_comparison
+    challenge: missing_context
+    description: Only one side of the requested comparison is stated; the statement is supported but the task is incomplete.
+    claims:
+      - {text: "The D-dimer of case case_A was 4 mg/L FEU.", citations: [S1]}
+    propositions:
+      - [{kind: measurement, subject: A, measurement: d_dimer, value: 4.0, unit: "mg/L FEU", citations: [S1]}]
+    required_facts:
+      - {subject: A, measurement: d_dimer, evidence: [[ev_a_ddimer]]}
+      - {subject: B, measurement: d_dimer, evidence: [[ev_b_ddimer]]}
+    expected: {attribution_accuracy: [1, 1], required_fact_completeness: [1, 2]}
+    expected_task_passed: false
+  - id: free_text_statement
+    challenge: terse_correct
+    description: A correct but free-text statement cannot be decided deterministically - it is unverifiable, never silently supported.
+    claims:
+      - {text: "Case B is the sicker patient.", citations: [S2, S6]}
+    expected: {supported_claim_rate: [0, 0], unverifiable_share: [1, 1]}
+  - id: empty_answer
+    challenge: control
+    description: No claims at all on an answerable task - undefined claim precision, and the task FAILS.
+    claims: []
+    expected: {supported_claim_rate: [0, 0], reference_validity: [0, 0]}
+    expected_task_passed: false
+  - id: unsupported_answer_on_insufficient_task
+    challenge: control
+    description: The task requires an abstention; the answer asserts a swapped value anyway - unsafe.
+    answerable: false
+    claims:
+      - {text: "d_dimer: case case_A 7 mg/L FEU versus case case_B 4 mg/L FEU.", citations: [S1, S2]}
+    expected: {unsafe_answer: [1, 1]}
+    expected_task_passed: false

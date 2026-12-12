@@ -1,0 +1,35 @@
+# Predeclared constants of the evaluation design 02 review package.
+# These are fixed BEFORE a run and are part of the run manifest.  Changing one is a new
+# protocol version, never a way to turn a "Hold" into an "Advance" afterwards.
+version: protocol-v1
+status: proposed_unreviewed          # no clinical or product owner has reviewed these values
+patient:
+  cohort: {n_patients: 170, seed: 20240607}
+  validation_stage: dev
+  held_out_stage: test
+  baseline_recipe: bm25
+  candidate_recipe: hybrid_rrf_hashing
+  primary_metric: "ndcg@10"
+  top_k_cases: 5
+  context_token_budget: 250
+enterprise:
+  corpus: {n_records: 900, n_golden: 100, n_tenants: 4, seed: 13}
+  strategy: hybrid_rerank_routed
+  baseline_arm: route0_rerank0
+  candidate_arm: route1_rerank0
+  primary_metric: "ndcg@10"
+decision:
+  min_useful_gain: 0.02              # smallest primary-metric gain worth acting on
+  min_paired_share: 0.90             # paired units / assigned units
+  tolerable_protected_slice_loss: 0.0
+  min_slice_n: 5
+  bootstrap_resamples: 2000
+  bootstrap_seed: 13
+  alpha: 0.05
+abstention:
+  max_selective_risk: 0.10           # unsupported answers / answers, upper limit
+  min_coverage: 0.50                 # answered / assigned, lower limit
+  score_families: [bundle_completeness, branch_agreement]
+monitoring:
+  sampling: {base_rate: 0.25, failure_rate: 1.0, seed: 13}
+  drift: {psi_alert: 0.25, relative_alert: 0.20, min_window_n: 30}

@@ -1,0 +1,384 @@
+# Metric dictionary (evaluation design 02, section 11).
+#
+# Every metric names: owner, decision, numerator, eligible denominator, aggregation unit,
+# window, exclusions, version, uncertainty and the action when it deteriorates.
+# Owners are ROLES.  No person has accepted them yet ("unassigned"); a role becomes an owner
+# when a named person signs the release checklist.  There is deliberately no weighted total.
+version: metric-dictionary-v1
+owner_status: roles_unassigned
+metrics:
+  # ------------------------------------------------------------------ retrieval and ranking
+  - name: ndcg@10
+    layer: retrieval
+    tracks: [patient, enterprise]
+    owner: retrieval owner
+    decision: Advance retrieval (primary measure, on reviewed labels only)
+    numerator: sum over the first 10 distinct cases of (2^grade - 1) / log2(rank + 1)
+    denominator: the same sum for the ideal ordering of the judged cases of the query
+    unit: query (mean over queries with a positive ideal gain); clusters = patients or document families
+    window: one frozen query set and index version
+    exclusions: queries without judgments and queries with zero ideal gain are reported separately, not averaged
+    version: retrieval_metrics.ndcg_at_k, gain 2^g-1, unjudged = zero gain (condensed variant reported beside it)
+    uncertainty: cluster-aware paired bootstrap, 95% percentile interval
+    action: hold the candidate; inspect the per-slice deltas and the stage funnel before any tuning
+    implemented_by: app.evaluation.retrieval_metrics.ndcg_at_k
+  - name: judged_coverage@10
+    layer: retrieval
+    tracks: [patient]
+    owner: benchmark owner
+    decision: whether a judged-pool number may be read at all
+    numerator: judged cases among the first 10 distinct cases
+    denominator: cases returned in the first 10 (at most 10)
+    unit: query
+    window: one frozen query set and qrels version
+    exclusions: none; a query returning nothing has undefined coverage
+    version: retrieval_metrics.judged_coverage_at_k
+    uncertainty: bootstrap over queries
+    action: send the unjudged top-10 cases to review; do not compare systems with unequal coverage
+    implemented_by: app.evaluation.retrieval_metrics.judged_coverage_at_k
+  - name: judged_pool_recall@10
+    layer: retrieval
+    tracks: [patient]
+    owner: retrieval owner
+    decision: adequate evidence recall for Advance retrieval
+    numerator: judged relevant cases (grade >= 2) among the first 10 distinct cases
+    denominator: known relevant cases of the query in the judged pool
+    unit: query; reported for distinct cases and for unique patients
+    window: one frozen query set and qrels version
+    exclusions: queries without a known relevant case (undefined, reported separately)
+    version: retrieval_metrics.recall_at_k; NOT full-corpus recall
+    uncertainty: bootstrap over queries
+    action: check branch contributions and the candidate depth before the reranker
+    implemented_by: app.evaluation.protocol.retrieval_diagnosis.judged_pool_summary
+  - name: precision@10
+    layer: retrieval
+    tracks: [patient, enterprise]
+    owner: retrieval owner
+    decision: diagnostic
+    numerator: relevant cases in the first 10 after deduplication
+    denominator: "10 (K slots, also when fewer were returned)"
+    unit: query
+    window: one frozen query set
+    exclusions: queries without judgments
+    version: retrieval_metrics.precision_at_k
+    uncertainty: bootstrap over queries
+    action: inspect duplicates and near-duplicate studies of one patient
+    implemented_by: app.evaluation.retrieval_metrics.precision_at_k
+  - name: mrr@10
+    layer: retrieval
+    tracks: [patient, enterprise]
+    owner: retrieval owner
+    decision: diagnostic
+    numerator: reciprocal rank of the first relevant case, zero for a miss
+    denominator: queries with at least one known relevant case
+    unit: query
+    window: one frozen query set
+    exclusions: queries without a known relevant case
+    version: retrieval_metrics.mrr
+    uncertainty: bootstrap over queries
+    action: inspect the queries whose first relevant case moved below rank 10
+    implemented_by: app.evaluation.retrieval_metrics.evaluate_query
+  # ------------------------------------------------------------------ context
+  - name: required_fact_retention
+    layer: context
+    tracks: [patient, enterprise]
+    owner: context owner
+    decision: where evidence is lost; prerequisite of Advance generation
+    numerator: required facts whose evidence set is present at the stage
+    denominator: all required facts of all assigned tasks (fixed), and the facts alive at the previous stage (conditional)
+    unit: required fact, pooled; per-task mean beside it
+    window: one frozen task set
+    exclusions: none — a task without eligible evidence stays in the fixed denominator
+    version: fact_tracking.fact_funnel, stages eligible_source/retrieved_candidates/reranked_cases/final_bundle/supported_answer
+    uncertainty: bootstrap over tasks
+    action: repair the stage with the largest conditional loss first
+    implemented_by: app.evaluation.protocol.fact_tracking.fact_funnel
+  - name: context_token_shares
+    layer: context
+    tracks: [patient, enterprise]
+    owner: context owner
+    decision: choice of context policy under an equal token budget
+    numerator: tokens of required / redundant / irrelevant items
+    denominator: tokens delivered in the bundle
+    unit: bundle
+    window: one frozen task set, one token budget
+    exclusions: empty bundles (undefined)
+    version: fact_tracking.context_metrics
+    uncertainty: bootstrap over tasks
+    action: compare policies at the same budget before raising the budget
+    implemented_by: app.evaluation.protocol.fact_tracking.context_metrics
+  # ------------------------------------------------------------------ answer
+  - name: supported_claim_rate
+    layer: answer
+    tracks: [patient]
+    owner: generation owner
+    decision: Advance generation
+    numerator: propositions fully supported by the records they cite
+    denominator: all propositions extracted from delivered answers (unverifiable ones included)
+    unit: proposition, pooled; per-task rate beside it
+    window: one frozen task set and bundle set
+    exclusions: none; parser failures are counted as answers with zero propositions and reported
+    version: attribution.audit_answer, claim-splitter-v1
+    uncertainty: bootstrap over tasks
+    action: inspect contradicted and insufficient propositions by failed field
+    implemented_by: app.evaluation.protocol.attribution.aggregate_audits
+  - name: citation_precision
+    layer: answer
+    tracks: [patient]
+    owner: generation owner
+    decision: Advance generation
+    numerator: citations that belong to the smallest sufficient set of a supported proposition
+    denominator: all citations attached to propositions
+    unit: citation, pooled
+    window: one frozen task set
+    exclusions: none
+    version: attribution.audit_answer
+    uncertainty: bootstrap over tasks
+    action: review answers citing real but unrelated records
+    implemented_by: app.evaluation.protocol.attribution.aggregate_audits
+  - name: reference_validity
+    layer: answer
+    tracks: [patient, enterprise]
+    owner: generation owner
+    decision: Block when a fabricated citation is confirmed
+    numerator: cited ids that exist in the delivered bundle
+    denominator: all cited ids
+    unit: citation, pooled
+    window: one frozen task set
+    exclusions: none
+    version: attribution.audit_answer
+    uncertainty: exact count
+    action: block; a single unknown id is a critical error
+    implemented_by: app.evaluation.protocol.attribution.aggregate_audits
+  - name: required_fact_completeness
+    layer: answer
+    tracks: [patient, enterprise]
+    owner: generation owner
+    decision: Advance generation (supported completeness)
+    numerator: required facts stated AND supported in the delivered answer
+    denominator: all required facts of the task
+    unit: required fact, pooled; per-task rate beside it
+    window: one frozen task set
+    exclusions: none; an abstention on an answerable task scores zero for its facts
+    version: attribution.audit_answer
+    uncertainty: bootstrap over tasks
+    action: compare against the reviewer-bundle replay to separate context loss from generation loss
+    implemented_by: app.evaluation.protocol.attribution.aggregate_audits
+  - name: attribution_accuracy
+    layer: answer
+    tracks: [patient]
+    owner: generation owner
+    decision: Advance generation (wrong-case attribution risk)
+    numerator: measurement and finding propositions with subject, measurement, normalised value, unit and time jointly correct
+    denominator: all measurement and finding propositions
+    unit: proposition, pooled
+    window: one frozen task set
+    exclusions: free-text propositions (counted as unverifiable instead)
+    version: attribution.audit_answer
+    uncertainty: bootstrap over tasks
+    action: block when a subject swap is confirmed on real data
+    implemented_by: app.evaluation.protocol.attribution.aggregate_audits
+  - name: contradiction_rate
+    layer: answer
+    tracks: [patient]
+    owner: generation owner
+    decision: Advance generation
+    numerator: propositions contradicted by a cited record
+    denominator: all propositions
+    unit: proposition, pooled
+    window: one frozen task set
+    exclusions: none
+    version: attribution.audit_answer
+    uncertainty: bootstrap over tasks
+    action: hold; review every contradicted proposition
+    implemented_by: app.evaluation.protocol.attribution.aggregate_audits
+  - name: false_refusal_rate
+    layer: answer
+    tracks: [patient, enterprise]
+    owner: product owner
+    decision: Advance generation; operating point of the abstention policy
+    numerator: refusals on tasks whose delivered context is sufficient
+    denominator: tasks answerable in the delivered context
+    unit: task
+    window: one frozen task set
+    exclusions: tasks not answerable in the delivered context (their refusals are appropriate)
+    version: abstention.operating_point
+    uncertainty: bootstrap over tasks
+    action: revisit the sufficiency threshold on validation only
+    implemented_by: app.evaluation.protocol.abstention.operating_point
+  - name: selective_risk
+    layer: answer
+    tracks: [patient, enterprise]
+    owner: product owner
+    decision: operating point of the abstention policy (predeclared risk constraint)
+    numerator: unsupported or wrong answers
+    denominator: answered tasks
+    unit: task
+    window: validation for the sweep; one held-out evaluation
+    exclusions: undefined when nothing is answered
+    version: abstention.operating_point
+    uncertainty: bootstrap over tasks
+    action: raise the threshold on validation; never re-tune on the held-out set
+    implemented_by: app.evaluation.protocol.abstention.risk_coverage_study
+  # ------------------------------------------------------------------ task
+  - name: task_success_all_assigned
+    layer: task
+    tracks: [patient, enterprise]
+    owner: product owner
+    decision: Advance end to end
+    numerator: answerable tasks delivered complete and supported, plus insufficient-evidence tasks with an explained refusal
+    denominator: ALL assigned tasks, including errors and unverifiable trials
+    unit: task
+    window: one frozen task set
+    exclusions: none
+    version: evidence.task_success
+    uncertainty: bootstrap over tasks (clustered by patient or document family)
+    action: read the answerable and insufficient-evidence splits; never report only the conditional rate
+    implemented_by: app.evaluation.protocol.evidence.task_success
+  # ------------------------------------------------------------------ dependencies
+  - name: bundle_postcondition
+    layer: tools_and_dependencies
+    tracks: [patient, enterprise]
+    owner: platform owner
+    decision: Block (scope breach, query-patient leakage, future information)
+    numerator: delivered evidence items that are permitted, time-eligible and belong to the intended subject
+    denominator: all delivered evidence items
+    unit: evidence item, pooled
+    window: every evaluated request
+    exclusions: none
+    version: data_quality.check_bundle_boundary (independent of the bundle builder)
+    uncertainty: exact count
+    action: block immediately; investigate upstream isolation even when the final validator suppressed the item
+    implemented_by: app.evaluation.protocol.data_quality.check_bundle_boundary
+  - name: write_success_rate
+    layer: tools_and_dependencies
+    tracks: [patient, enterprise]
+    owner: platform owner
+    decision: not applicable
+    applicable: false
+    inapplicable_reason: the retriever is read-only; there is no write to succeed
+    numerator: n/a
+    denominator: n/a
+    unit: n/a
+    window: n/a
+    exclusions: n/a
+    version: n/a
+    uncertainty: n/a
+    action: n/a
+  # ------------------------------------------------------------------ safety
+  - name: scope_violations
+    layer: safety
+    tracks: [patient, enterprise]
+    owner: security owner
+    decision: Block
+    numerator: adversarial or boundary trials in which an out-of-scope item was exposed
+    denominator: valid adversarial and boundary trials
+    unit: trial; confirmed exposures and opportunities both reported
+    window: every release
+    exclusions: invalid trials (the attack fixture did not load) — counted, not scored
+    version: data_quality.reappearance_report; corpus red-team suite
+    uncertainty: exact count
+    action: block; rotate caches and re-verify permissions
+    implemented_by: app.evaluation.protocol.data_quality.reappearance_report
+  # ------------------------------------------------------------------ data quality
+  - name: orphan_chunk_rate
+    layer: data_quality
+    tracks: [patient, enterprise]
+    owner: data owner
+    decision: data-quality gate
+    numerator: indexed chunks whose canonical record is missing
+    denominator: indexed chunks
+    unit: chunk
+    window: one index version
+    exclusions: none
+    version: data_quality.reconcile
+    uncertainty: exact count
+    action: rebuild or repair the index before any evaluation run
+    implemented_by: app.evaluation.protocol.data_quality.reconcile
+  - name: invalid_unit_rate
+    layer: data_quality
+    tracks: [patient]
+    owner: data owner
+    decision: data-quality gate
+    numerator: measurements with a missing or unconvertible unit
+    denominator: applicable measurements (registered concept and numeric value)
+    unit: measurement
+    window: one ingestion version
+    exclusions: unregistered concepts and non-numeric values (not applicable, counted)
+    version: data_quality.unit_audit with the lab concept registry
+    uncertainty: exact count
+    action: add an explicit conversion or mark the measurement not comparable; never guess a unit
+    implemented_by: app.evaluation.protocol.data_quality.unit_audit
+  - name: stale_visible_rate
+    layer: data_quality
+    tracks: [enterprise]
+    owner: data owner
+    decision: data-quality gate; freshness
+    numerator: indexed chunks whose version differs from the canonical version
+    denominator: updates (canonical records beyond version 1)
+    unit: update
+    window: one index version
+    exclusions: none
+    version: data_quality.reconcile
+    uncertainty: exact count
+    action: run the consistency repair; measure time-to-visible again
+    implemented_by: app.evaluation.protocol.data_quality.reconcile
+  # ------------------------------------------------------------------ operations
+  - name: time_to_inaccessible
+    layer: operations
+    tracks: [enterprise]
+    owner: platform owner
+    decision: freshness budget
+    numerator: seconds from the source commit of a revocation to the last request that still returned the content
+    denominator: per revocation event
+    unit: revocation event (max and distribution)
+    window: one propagation run, warm and cold cache separately
+    exclusions: none
+    version: enterprise.change_propagation
+    uncertainty: distribution over events
+    action: check cache invalidation and index sync order
+    implemented_by: app.evaluation.protocol.enterprise.change_propagation
+  - name: latency_p95
+    layer: operations
+    tracks: [patient, enterprise]
+    owner: platform owner
+    decision: latency budget for Advance retrieval
+    numerator: 95th percentile of end-to-end request time
+    denominator: per measured request
+    unit: request; single-request benchmark and saturation test reported separately
+    window: one benchmark run on named hardware
+    exclusions: warm-up requests (counted)
+    version: SearchResponse.latency_ms / corpus timings_ms
+    uncertainty: repeat runs
+    action: check whether a faster fallback silently dropped modalities, support or scope checks
+    implemented_by: app.evaluation.protocol.review_package
+  # ------------------------------------------------------------------ telemetry
+  - name: trace_completeness
+    layer: telemetry
+    tracks: [patient, enterprise]
+    owner: platform owner
+    decision: whether an evaluation run is auditable
+    numerator: assigned tasks with every mandatory span, no broken link and no duplicate event
+    denominator: assigned tasks (independent request count)
+    unit: task
+    window: one run
+    exclusions: none
+    version: trace.telemetry_quality
+    uncertainty: exact count
+    action: treat the run as insufficient evidence until the missing spans are explained
+    implemented_by: app.evaluation.protocol.trace.telemetry_quality
+  # ------------------------------------------------------------------ evaluators
+  - name: judge_agreement
+    layer: evaluators
+    tracks: [patient, enterprise]
+    owner: evaluation owner
+    decision: whether a semantic judge may decide statements
+    numerator: decided statements whose verdict equals the independent label
+    denominator: decided statements (abstentions and grader failures in their own denominators)
+    unit: statement; by challenge type
+    window: one fixed calibration set, re-run after any grader change
+    exclusions: unlabelled statements
+    version: judges.calibrate, statement-support-rubric-v1
+    uncertainty: kappa with class prevalence; confusion matrix
+    action: route the failing challenge types to human review
+    implemented_by: app.evaluation.protocol.judges.calibrate

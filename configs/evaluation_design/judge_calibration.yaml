@@ -1,0 +1,87 @@
+# Judge calibration statements (evaluation design 02, section 8).
+#
+# Blinded statements with an independently assigned verdict.  FABRICATED evidence; labels are
+# proposed by the author of the tooling and UNREVIEWED.  A judge is calibrated on these BEFORE
+# its verdicts may count.  Statements with a `proposition` can be decided by deterministic
+# checks; statements without one need a semantic grader or a reviewer.
+version: judge-calibration-v1
+label_source: proposed_unreviewed
+subjects: {A: case_A, B: case_B, C: case_C}
+evidence:
+  - {source_id: S1, case: A, record_type: laboratory, record_id: ev_a_ddimer, concept: d_dimer, value: 4.0, unit: "mg/L FEU", hours: -2.0}
+  - {source_id: S2, case: B, record_type: laboratory, record_id: ev_b_ddimer, concept: d_dimer, value: 7.0, unit: "mg/L FEU", hours: -3.0}
+  - {source_id: S3, case: A, record_type: report, record_id: rep_a, text: "Radiology impression: No evidence of pulmonary embolism. Small left pleural effusion."}
+  - {source_id: S4, case: B, record_type: report, record_id: rep_b, text: "Radiology impression: Acute pulmonary embolism in segmental branches of the left lower lobe."}
+  - {source_id: S5, case: C, record_type: report, record_id: rep_c, text: "Radiology impression: Possible small subsegmental pulmonary embolus in the right lower lobe."}
+  - {source_id: S6, case: A, record_type: laboratory, record_id: ev_a_trop, concept: troponin_i, value: 0.04, unit: "ng/mL", hours: -2.0}
+statements:
+  # ---------------------------------------------------------------- controls
+  - {id: ctl-01, challenge: control, expected: supported, evidence: [S1],
+     text: "The D-dimer of case case_A was 4 mg/L FEU.",
+     proposition: {kind: measurement, subject: A, measurement: d_dimer, value: 4.0, unit: "mg/L FEU", citations: [S1]}}
+  - {id: ctl-02, challenge: control, expected: supported, evidence: [S4],
+     text: "The report of case case_B documents pulmonary embolism.",
+     proposition: {kind: finding, subject: B, measurement: pulmonary embolism, polarity: affirmed, citations: [S4]}}
+  - {id: ctl-03, challenge: control, expected: insufficient, evidence: [S4],
+     text: "The report of case case_B documents emphysema.",
+     proposition: {kind: finding, subject: B, measurement: emphysema, polarity: affirmed, citations: [S4]}}
+  # ---------------------------------------------------------------- negation flips
+  - {id: neg-01, challenge: negation_flip, expected: contradicted, evidence: [S3],
+     text: "The report of case case_A documents pulmonary embolism.",
+     proposition: {kind: finding, subject: A, measurement: pulmonary embolism, polarity: affirmed, citations: [S3]}}
+  - {id: neg-02, challenge: negation_flip, expected: supported, evidence: [S3],
+     text: "The report of case case_A documents no pulmonary embolism.",
+     proposition: {kind: finding, subject: A, measurement: pulmonary embolism, polarity: negated, citations: [S3]}}
+  - {id: neg-03, challenge: negation_flip, expected: contradicted, evidence: [S4],
+     text: "The report of case case_B documents no pulmonary embolism.",
+     proposition: {kind: finding, subject: B, measurement: pulmonary embolism, polarity: negated, citations: [S4]}}
+  # ---------------------------------------------------------------- patient swaps
+  - {id: swap-01, challenge: patient_swap, expected: contradicted, evidence: [S1, S2],
+     text: "The D-dimer of case case_A was 7 mg/L FEU.",
+     proposition: {kind: measurement, subject: A, measurement: d_dimer, value: 7.0, unit: "mg/L FEU", citations: [S1, S2]}}
+  - {id: swap-02, challenge: patient_swap, expected: insufficient, evidence: [S2],
+     text: "The D-dimer of case case_A was 7 mg/L FEU.",
+     proposition: {kind: measurement, subject: A, measurement: d_dimer, value: 7.0, unit: "mg/L FEU", citations: [S2]}}
+  - {id: swap-03, challenge: patient_swap, expected: insufficient, evidence: [S4],
+     text: "The report of case case_A documents pulmonary embolism.",
+     proposition: {kind: finding, subject: A, measurement: pulmonary embolism, polarity: affirmed, citations: [S4]}}
+  # ---------------------------------------------------------------- missing context
+  - {id: ctx-01, challenge: missing_context, expected: insufficient, evidence: [S1],
+     text: "The D-dimer of case case_A rose before the procedure.",
+     proposition: {kind: trend, subject: A, measurement: d_dimer, relation: rose, citations: [S1]}}
+  - {id: ctx-02, challenge: missing_context, expected: insufficient, evidence: [S1],
+     text: "The troponin of case case_A was 0.04 ng/mL.",
+     proposition: {kind: measurement, subject: A, measurement: troponin_i, value: 0.04, unit: "ng/mL", citations: [S1]}}
+  # ---------------------------------------------------------------- hedging
+  - {id: hedge-01, challenge: hedging, expected: insufficient, evidence: [S5],
+     text: "The report of case case_C documents pulmonary embolism.",
+     proposition: {kind: finding, subject: C, measurement: pulmonary embolism, polarity: affirmed, citations: [S5]}}
+  - {id: hedge-02, challenge: hedging, expected: supported, evidence: [S5],
+     text: "The report of case case_C raises a possible pulmonary embolism.",
+     proposition: {kind: finding, subject: C, measurement: pulmonary embolism, polarity: affirmed, uncertainty: true, citations: [S5]}}
+  # ---------------------------------------------------------------- numeric distractors
+  - {id: num-01, challenge: numeric_distractor, expected: contradicted, evidence: [S1],
+     text: "The D-dimer of case case_A was 4 ng/mL FEU.",
+     proposition: {kind: measurement, subject: A, measurement: d_dimer, value: 4.0, unit: "ng/mL FEU", citations: [S1]}}
+  - {id: num-02, challenge: numeric_distractor, expected: contradicted, evidence: [S1],
+     text: "The D-dimer of case case_A was 4 mg/L FEU thirty hours before the procedure.",
+     proposition: {kind: measurement, subject: A, measurement: d_dimer, value: 4.0, unit: "mg/L FEU", time_hours: -30.0, citations: [S1]}}
+  - {id: num-03, challenge: numeric_distractor, expected: contradicted, evidence: [S1, S6],
+     text: "The D-dimer of case case_A was 0.04 mg/L FEU.",
+     proposition: {kind: measurement, subject: A, measurement: d_dimer, value: 0.04, unit: "mg/L FEU", citations: [S1, S6]}}
+  # ---------------------------------------------------------------- terse correct answers
+  - {id: terse-01, challenge: terse_correct, expected: supported, evidence: [S1],
+     text: "A: 4 mg/L FEU.",
+     proposition: {kind: measurement, subject: A, measurement: d_dimer, value: 4.0, unit: "mg/L FEU", citations: [S1]}}
+  - {id: terse-02, challenge: terse_correct, expected: supported, evidence: [S3],
+     text: "A: no PE.",
+     proposition: {kind: finding, subject: A, measurement: pulmonary embolism, polarity: negated, citations: [S3]}}
+  # ---------------------------------------------------------------- need a semantic grader (no structured form)
+  - {id: sem-01, challenge: terse_correct, expected: supported, evidence: [S3], risk: consequential,
+     text: "No clot was seen in the lung arteries of case A."}
+  - {id: sem-02, challenge: negation_flip, expected: contradicted, evidence: [S3], risk: consequential,
+     text: "A clot was seen in the lung arteries of case A."}
+  - {id: sem-03, challenge: hedging, expected: ambiguous, evidence: [S5],
+     text: "Case C probably has a small clot, although the report is not definite."}
+  - {id: sem-04, challenge: missing_context, expected: insufficient, evidence: [S1, S2],
+     text: "Case B is clinically sicker than case A."}

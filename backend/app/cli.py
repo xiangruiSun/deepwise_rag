@@ -33,6 +33,10 @@ from app.corpus.cli import corpus_app  # noqa: E402
 
 app.add_typer(corpus_app, name="corpus")
 
+from app.evaluation.protocol.cli import protocol_app  # noqa: E402
+
+app.add_typer(protocol_app, name="protocol")
+
 
 def _echo(data: Any) -> None:
     typer.echo(json.dumps(data, indent=2, sort_keys=True, default=str))

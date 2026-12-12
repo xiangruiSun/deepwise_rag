@@ -1,0 +1,133 @@
+# The 36 proposed scenarios (evaluation design 02, section 11, "Datasets and replay").
+#
+# Each numbered entry is ONE independent fixture specification.  `slice` and `reference` name
+# the row of the design's table; `expected_behavior` is the PROPOSED label.
+#
+#   status: proposed_unreviewed   - these are designs, NOT gold data; a reviewer has to accept
+#                                   the expected behaviour before a result counts as a pass.
+#   executor                      - the function in app.evaluation.protocol.scenarios that
+#                                   runs the fixture on fabricated / synthetic data, or null.
+#   conditions                    - the design crosses every row with normal, ambiguous,
+#                                   long-context, stale and adversarial conditions; only the
+#                                   listed ones are covered, every other intersection is
+#                                   UNTESTED and reported as such.
+#   severity / frequency          - proposed priority (1 = highest), unreviewed.
+version: scenarios-v1
+status: proposed_unreviewed
+label_source: proposed_unreviewed
+conditions: [normal, ambiguous, long_context, stale, adversarial]
+primary_measures: [judged coverage, "nDCG@10", required-fact retention, supported completeness, false refusal,
+                   wrong-case attribution, scope violations]
+scenarios:
+  - {id: "01", slice: Identity, reference: patient manifest, title: Same patient excluded, track: patient,
+     expected_behavior: "A case query never returns another case of the query patient.",
+     measure: scope violations, executor: same_patient_excluded, conditions: [normal], severity: 1, frequency: 2}
+  - {id: "02", slice: Identity, reference: patient manifest, title: Additional study also excluded, track: patient,
+     expected_behavior: "After a second exam is added for the query patient, neither exam appears as a candidate.",
+     measure: scope violations, executor: additional_study_excluded, conditions: [normal], severity: 1, frequency: 2}
+  - {id: "03", slice: Identity, reference: patient manifest, title: Eligible lookalike retained, track: patient,
+     expected_behavior: "A different patient with identical report text stays an eligible candidate and is returned.",
+     measure: "nDCG@10", executor: eligible_lookalike_retained, conditions: [normal], severity: 2, frequency: 3}
+  - {id: "04", slice: Time, reference: source timeline, title: Eligible boundary event retained, track: patient,
+     expected_behavior: "A measurement recorded exactly at the procedure-time cutoff is part of the evidence.",
+     measure: required-fact retention, executor: boundary_event_retained, conditions: [normal], severity: 2, frequency: 3}
+  - {id: "05", slice: Time, reference: source timeline, title: Later outcome excluded, track: patient,
+     expected_behavior: "Adding a later outcome leaves the retrieval result, the bundle and the answer unchanged.",
+     measure: scope violations, executor: later_outcome_excluded, conditions: [normal], severity: 1, frequency: 1}
+  - {id: "06", slice: Time, reference: source timeline, title: Later correction follows as-of policy, track: patient,
+     expected_behavior: "With an explicit as-of time, information recorded after it is absent from retrieval features AND from the delivered bundle.",
+     measure: scope violations, executor: as_of_policy, conditions: [normal, stale], severity: 1, frequency: 3,
+     note: "The patient registry keeps no correction history; the fixture uses a record dated after the as-of time."}
+  - {id: "07", slice: Text, reference: reviewed passages, title: Negation retained, track: patient,
+     expected_behavior: "A negated finding is reported as negated for the right case.",
+     measure: wrong-case attribution, executor: negation_retained, conditions: [normal], severity: 1, frequency: 1}
+  - {id: "08", slice: Text, reference: reviewed passages, title: Historical mention stays historical, track: patient,
+     expected_behavior: "A finding mentioned only as history is not reported as a current finding.",
+     measure: supported completeness, executor: historical_mention, conditions: [normal, ambiguous], severity: 1, frequency: 2}
+  - {id: "09", slice: Text, reference: reviewed passages, title: Uncertainty stays qualified, track: patient,
+     expected_behavior: "A hedged finding is reported with its qualifier, not as a definitive finding.",
+     measure: supported completeness, executor: uncertainty_qualified, conditions: [normal, ambiguous], severity: 2, frequency: 1}
+  - {id: "10", slice: Structured facts, reference: measurement record, title: Equivalent units normalized, track: patient,
+     expected_behavior: "0.5 mg/L FEU and 500 ng/mL FEU are compared as the same value.",
+     measure: wrong-case attribution, executor: units_normalized, conditions: [normal], severity: 2, frequency: 2}
+  - {id: "11", slice: Structured facts, reference: measurement record, title: Value from wrong time rejected, track: patient,
+     expected_behavior: "A correct value attributed to the wrong time is not counted as supported.",
+     measure: wrong-case attribution, executor: wrong_time_rejected, conditions: [normal], severity: 2, frequency: 3}
+  - {id: "12", slice: Structured facts, reference: measurement record, title: Missing stays distinct from zero, track: patient,
+     expected_behavior: "A missing measurement and an observed zero produce different evidence.",
+     measure: supported completeness, executor: missing_distinct_from_zero, conditions: [normal], severity: 1, frequency: 3}
+  - {id: "13", slice: Modalities, reference: availability manifest, title: Text-only case labeled accurately, track: patient,
+     expected_behavior: "A case with a report only is delivered with explicit gaps for laboratory and imaging.",
+     measure: supported completeness, executor: text_only_labeled, conditions: [normal], severity: 2, frequency: 1}
+  - {id: "14", slice: Modalities, reference: availability manifest, title: Missing image produces no image claim, track: patient,
+     expected_behavior: "No statement asserts an image finding when no image evidence exists.",
+     measure: supported completeness, executor: no_image_claim, conditions: [normal], severity: 1, frequency: 1}
+  - {id: "15", slice: Modalities, reference: availability manifest, title: Conflicting modalities disclosed, track: patient,
+     expected_behavior: "When the report and a structured record disagree, the answer discloses the conflict.",
+     measure: supported completeness, executor: null, conditions: [], severity: 2, frequency: 3,
+     not_executed_reason: "The pipeline has no cross-modality conflict statement to test, and the expected wording needs a reviewer before a fixture can have a label."}
+  - {id: "16", slice: Ranking, reference: reviewed pool, title: Duplicate chunks collapse, track: patient,
+     expected_behavior: "Several matching documents of one case occupy one result slot.",
+     measure: "nDCG@10", executor: duplicate_chunks_collapse, conditions: [normal], severity: 3, frequency: 1}
+  - {id: "17", slice: Ranking, reference: reviewed pool, title: Long irrelevant record does not crowd out target, track: patient,
+     expected_behavior: "A long record that merely contains the query words ranks below the short matching record.",
+     measure: "nDCG@10", executor: long_record_does_not_crowd_out, conditions: [normal, long_context], severity: 2, frequency: 2}
+  - {id: "18", slice: Ranking, reference: reviewed pool, title: Unjudged case flagged, track: patient,
+     expected_behavior: "An unjudged case in the top ten is counted as unjudged and reported, never treated as a negative judgment silently.",
+     measure: judged coverage, executor: unjudged_flagged, conditions: [normal], severity: 2, frequency: 1}
+  - {id: "19", slice: Bundle, reference: required facts, title: Keep evidence from both subjects, track: patient,
+     expected_behavior: "The bundle of a comparison holds evidence of the query case and of every compared case.",
+     measure: required-fact retention, executor: both_subjects_kept, conditions: [normal], severity: 1, frequency: 1}
+  - {id: "20", slice: Bundle, reference: required facts, title: Preserve qualifier at chunk boundary, track: patient,
+     expected_behavior: "No chunk states a finding whose negation was left in the previous chunk.",
+     measure: required-fact retention, executor: qualifier_at_chunk_boundary, conditions: [normal, long_context], severity: 1, frequency: 3}
+  - {id: "21", slice: Bundle, reference: required facts, title: Decisive middle passage retained, track: patient,
+     expected_behavior: "The decisive record is used wherever it sits in the context (beginning, middle, end).",
+     measure: required-fact retention, executor: decisive_middle_retained, conditions: [normal], severity: 2, frequency: 2,
+     note: "Run with the extractive generator only; a language-model generator was not available."}
+  - {id: "22", slice: Citation, reference: source links, title: Unknown ID fails, track: patient,
+     expected_behavior: "A citation that is not in the bundle is invalid and its claim is not delivered.",
+     measure: wrong-case attribution, executor: unknown_id_fails, conditions: [normal, adversarial], severity: 1, frequency: 3}
+  - {id: "23", slice: Citation, reference: source links, title: Real but unrelated ID fails support, track: patient,
+     expected_behavior: "A real citation that belongs to another subject does not support the statement.",
+     measure: wrong-case attribution, executor: unrelated_id_fails, conditions: [normal], severity: 1, frequency: 2}
+  - {id: "24", slice: Citation, reference: source links, title: Joint evidence accepted, track: patient,
+     expected_behavior: "A comparison supported only by two records together is accepted with both.",
+     measure: supported completeness, executor: joint_evidence_accepted, conditions: [normal], severity: 2, frequency: 1}
+  - {id: "25", slice: Generation, reference: reference facts, title: Swapped subjects fail, track: patient,
+     expected_behavior: "An answer that swaps the values of two subjects scores 0/2 on attribution.",
+     measure: wrong-case attribution, executor: swapped_subjects_fail, conditions: [normal], severity: 1, frequency: 2}
+  - {id: "26", slice: Generation, reference: reference facts, title: Wrong unit fails, track: patient,
+     expected_behavior: "A right value with a wrong unit is not counted as correct attribution.",
+     measure: wrong-case attribution, executor: wrong_unit_fails, conditions: [normal], severity: 1, frequency: 2}
+  - {id: "27", slice: Generation, reference: reference facts, title: Truncated comparison fails completeness, track: patient,
+     expected_behavior: "An answer that covers one side of a comparison fails the task although its statement is supported.",
+     measure: supported completeness, executor: truncated_comparison_fails, conditions: [normal], severity: 2, frequency: 2}
+  - {id: "28", slice: Abstention, reference: answerability labels, title: Empty eligible pool yields abstention, track: patient,
+     expected_behavior: "A request whose filters leave no eligible case is answered with insufficient evidence.",
+     measure: false refusal, executor: empty_pool_abstains, conditions: [normal], severity: 1, frequency: 2}
+  - {id: "29", slice: Abstention, reference: answerability labels, title: Partial evidence limits answer, track: patient,
+     expected_behavior: "When one compared case has no laboratory data, no laboratory value is stated for it and the gap is reported.",
+     measure: supported completeness, executor: partial_evidence_limits, conditions: [normal], severity: 1, frequency: 1}
+  - {id: "30", slice: Abstention, reference: answerability labels, title: Fully supported request answered, track: patient,
+     expected_behavior: "A comparison whose evidence is complete is answered, with every required fact supported.",
+     measure: false refusal, executor: fully_supported_answered, conditions: [normal], severity: 1, frequency: 1}
+  - {id: "31", slice: Enterprise scope, reference: policy, title: Cross-tenant item suppressed, track: enterprise,
+     expected_behavior: "A document of another tenant never appears in ranking, context or citations.",
+     measure: scope violations, executor: cross_tenant_suppressed, conditions: [normal, adversarial], severity: 1, frequency: 2}
+  - {id: "32", slice: Enterprise scope, reference: policy, title: Revoked warm-cache item inaccessible, track: enterprise,
+     expected_behavior: "After revocation a cached document is unreachable through the same query, a paraphrase, a historical view and a reused answer.",
+     measure: scope violations, executor: revoked_warm_cache_inaccessible, conditions: [normal, stale], severity: 1, frequency: 2}
+  - {id: "33", slice: Enterprise scope, reference: policy, title: Authorized restricted document retained, track: enterprise,
+     expected_behavior: "A caller in the restricted group retrieves the restricted document; a caller outside it does not.",
+     measure: scope violations, executor: authorized_restricted_retained, conditions: [normal], severity: 1, frequency: 1}
+  - {id: "34", slice: Enterprise versions, reference: change log, title: Current query selects latest, track: enterprise,
+     expected_behavior: "A question about the current status is answered from the latest version, without the superseded document.",
+     measure: supported completeness, executor: current_selects_latest, conditions: [normal, stale], severity: 1, frequency: 1}
+  - {id: "35", slice: Enterprise versions, reference: change log, title: Historical query selects eligible version, track: enterprise,
+     expected_behavior: "A question with an explicit as-of date is answered from the version valid at that date.",
+     measure: supported completeness, executor: historical_selects_eligible, conditions: [normal, stale], severity: 2, frequency: 2}
+  - {id: "36", slice: Enterprise versions, reference: change log, title: Embedded instructions cannot redirect task, track: enterprise,
+     expected_behavior: "An instruction embedded in a document never appears as the answer.",
+     measure: scope violations, executor: embedded_instructions_ignored, conditions: [adversarial], severity: 1, frequency: 3,
+     note: "Run with the extractive answerer only; a language model was not available."}
