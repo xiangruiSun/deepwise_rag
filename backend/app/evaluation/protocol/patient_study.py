@@ -701,12 +701,16 @@ def recipe_variants(ctx: AppContext) -> dict[str, tuple[RetrievalRecipe | None, 
 
 
 def retrieval_matrix(ctx: AppContext, tasks: list[PatientTask], registry: Registry, policy: AccessPolicy,
-                     k: int = 10) -> dict[str, Any]:
+                     k: int = 10, pool_depth: int = 20) -> dict[str, Any]:
+    """Every runnable cell on the same tasks.  Each request asks for ``max(k, pool_depth)`` cases:
+    the measures are computed on the first ``k``, the deeper list feeds the review pool (the
+    design's pool depth of 20 per contributing system)."""
     patient_of = registry.patient_of()
+    depth = max(k, pool_depth)
+    pool_rankings: dict[str, dict[str, list[str]]] = {}
     observed = ObservedRetrievalService.wrap(ctx.retrieval)
     cells: dict[str, Any] = {}
     per_query_scores: dict[str, dict[str, float | None]] = {}
-    rankings: dict[str, dict[str, list[str]]] = {}
     branch_reports: dict[str, Any] = {}
     shared = {"passages_found_by_all_branches": 0, "of_which_share_one_document_id": 0}
     for name, (recipe, reason) in recipe_variants(ctx).items():
@@ -719,13 +723,15 @@ def retrieval_matrix(ctx: AppContext, tasks: list[PatientTask], registry: Regist
         errors = 0
         for task in tasks:
             try:
-                response = observed.search(search_request(ctx, task.query, recipe.recipe_id, k), policy, recipe)
+                response = observed.search(search_request(ctx, task.query, recipe.recipe_id, depth), policy, recipe)
             except Exception:
                 # a failed query stays in every denominator with an empty ranking (score 0)
                 errors += 1
                 per_query[task.query.query_id] = ([], task.qrels)
                 continue
-            ranked = [r.case_id for r in response.results]
+            deep = [r.case_id for r in response.results]
+            pool_rankings.setdefault(name, {})[task.query.query_id] = deep
+            ranked = deep[:k]
             per_query[task.query.query_id] = (ranked, task.qrels)
             latencies.append(float(sum(response.latency_ms.values())))
             unit_rows.append(retrieval_diagnosis.unit_audit(ranked, patient_of, k))
@@ -780,7 +786,6 @@ def retrieval_matrix(ctx: AppContext, tasks: list[PatientTask], registry: Regist
                             if key != "disagreements"} if name in ("bm25", "hybrid_rrf") else None,
         }
         per_query_scores[name] = {q: row["zero_gain"] for q, row in policy_report["per_query"].items()}
-        rankings[name] = {q: ranked for q, (ranked, _j) in per_query.items()}
     fusion = {
         "n_queries": len(branch_reports),
         "union_positives": sum(r["union_positives"] for r in branch_reports.values()),
@@ -788,7 +793,8 @@ def retrieval_matrix(ctx: AppContext, tasks: list[PatientTask], registry: Regist
         **{f"{branch}_{key}": sum(r["branches"][branch][key] for r in branch_reports.values())
            for branch in ("bm25", "dense") for key in ("unique_positives", "buried_by_fusion", "rescued_by_fusion")},
     }
-    return {"k": k, "cells": cells, "per_query_scores": per_query_scores, "rankings": rankings,
+    return {"k": k, "cells": cells, "per_query_scores": per_query_scores,
+            "pool_depth": depth, "pool_rankings": pool_rankings,
             "fusion_branch_contributions": fusion,
             "document_fusion_identity": {
                 **shared, "recipe": "hybrid_rrf", "n_queries": len(tasks),

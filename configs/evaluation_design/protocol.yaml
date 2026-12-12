@@ -18,6 +18,9 @@ enterprise:
   baseline_arm: route0_rerank0
   candidate_arm: route1_rerank0
   primary_metric: "ndcg@10"
+annotation:
+  pool_depth: 20                     # per contributing system, deduplicated before review
+  outside_pool_sample_per_query: 5   # eligible cases NOT in the pool, to estimate blind spots
 decision:
   min_useful_gain: 0.02              # smallest primary-metric gain worth acting on
   min_paired_share: 0.90             # paired units / assigned units
@@ -30,6 +33,16 @@ abstention:
   max_selective_risk: 0.10           # unsupported answers / answers, upper limit
   min_coverage: 0.50                 # answered / assigned, lower limit
   score_families: [bundle_completeness, branch_agreement]
+# Retention by data class (design section 11, data controls).  PROPOSED: no data owner has approved
+# these rules and no long-lived store exists that could enforce them; the package only checks that
+# every class it writes is declared here.
+data_controls:
+  retention:
+    restricted_evidence_mapping: restricted work directory only; removed with it; never committed or exported
+    review_pool: restricted work directory only; a deleted record is purged from it (forget, purge_evidence)
+    span_files: traces/ of the output directory, git-ignored; opaque tokens only
+    tracking_store: restricted work directory only (MLflow database of the reconstruction check)
+    aggregate_results: committed; no record identifier (export guard)
 monitoring:
   sampling: {base_rate: 0.25, failure_rate: 1.0, seed: 13}
   drift: {psi_alert: 0.25, relative_alert: 0.20, min_window_n: 30}

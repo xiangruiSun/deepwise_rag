@@ -126,7 +126,10 @@ def annotation_md(results: dict[str, Any]) -> str:
             ["Tasks if every system list were judged separately", pool["naive_budget_tasks"]],
             ["Union size per query (min / mean / max)", f"{union['min']} / {union['mean']:.1f} / {union['max']}"],
             ["Outside-pool sample per query", pool["outside_pool_sample_per_query"]],
-            ["Outside-pool tasks drawn", pool["n_outside_pool_tasks"]]]), "",
+            ["Outside-pool tasks drawn", pool["n_outside_pool_tasks"]],
+            ["Labels produced by a reviewer", results["patient"]["annotation_pool"]["labels_produced"]]]), "",
+        f"The blinded tasks and, separately, their provenance are written to "
+        f"{results['patient']['annotation_pool']['files']}; they are not part of this package.", "",
         "The outside-pool sample exists to estimate what pooling misses (`blind_spot_estimate`). "
         "**NOT EXECUTED:** it needs the reviewers' labels.", "",
         "## 4. Evidence annotation", "",
@@ -615,6 +618,10 @@ def main_report(results: dict[str, Any], cards: dict[str, Scorecard], check: dic
              f"{results['export_privacy']['raw_identifiers_known']} / "
              f"{results['export_privacy']['replaced_by_tokens_in_results']} / 0 (a file with one is not written)",
              "same check, both registries"],
+            ["Retention declared for every data class written (proposed, not enforced by a store)",
+             f"{len(results['data_controls']['classes_written']) - len(results['data_controls']['classes_without_a_declared_retention'])}"
+             f" of {len(results['data_controls']['classes_written'])} classes; without a rule: "
+             f"{results['data_controls']['classes_without_a_declared_retention'] or 'none'}", "same declaration"],
             ["One deliberately removed event", _status(gaps_p["missing_event"], ("removed", "detected")),
              _status(gaps_e["missing_event"], ("removed", "detected"))],
             ["MLflow: runner logging and reconstruction of one failed comparison",

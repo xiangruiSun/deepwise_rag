@@ -313,6 +313,7 @@ class DecisionEvidence:
     retrieval_delta: dict[str, Any] | None = None                   # cluster_paired_bootstrap output
     min_useful_gain: float | None = None                            # predeclared
     protected_slices: dict[str, Any] | None = None                  # slice_deltas output
+    win_tie_loss: dict[str, Any] | None = None                      # win_tie_loss output (memo only)
     evidence_recall_adequate: bool | None = None
     latency_within_budget: bool | None = None
     # Advance generation (on frozen bundles)
@@ -480,6 +481,14 @@ def render_memo(e: DecisionEvidence, d: Decision, linked_examples: list[str] | N
 
     interval = ("not measured" if delta.get("ci_low") is None
                 else f"[{delta['ci_low']:+.4f}, {delta['ci_high']:+.4f}]")
+    wtl = e.win_tie_loss
+    wtl_text = ("not measured" if not wtl else
+                f"{wtl['wins']} / {wtl['ties']} / {wtl['losses']} of {wtl['n_pairs']}; clusters improved "
+                f"{wtl['clusters_improved']}, worsened {wtl['clusters_worsened']} of {wtl['n_clusters']}")
+    share = ((wtl or {}).get("concentration") or {}).get("share_of_positive_gain")
+    concentration_text = ("not measured" if not wtl else "no cluster improved" if share is None else
+                          f"the top {wtl['concentration']['top_n_clusters']} of {wtl['n_clusters']} clusters carry "
+                          f"{share:.3f} of the summed positive gain")
     lines = [
         f"# Decision memo — {e.track.value} track", "",
         f"**Decision: {d.decision}** (scope: {d.scope})", "",
@@ -497,6 +506,8 @@ def render_memo(e: DecisionEvidence, d: Decision, linked_examples: list[str] | N
         f"{comp.get('paired', '—')} |",
         f"| Exclusions by reason | {comp.get('excluded_by_reason', 'not measured')} |",
         f"| Clusters resampled | {delta.get('n_clusters', 'not measured')} |",
+        f"| Wins / ties / losses (paired units) | {wtl_text} |",
+        f"| Concentration of the improvement | {concentration_text} |",
         f"| Strongest gain | {slice_text(best)} |",
         f"| Worst slice | {slice_text(worst)} |",
         f"| Task cost | {e.task_cost or 'not measured'} |",

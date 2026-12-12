@@ -182,7 +182,7 @@ def patient_track(workdir: Path, protocol: dict[str, Any], out: Path, quick: boo
         "data_quality": ps.data_quality_gate(ctx, reg, dev_runs, root),
         "operations": operations_summary(recorder.spans),
         "collection": _collection(recorder, sorted(reg.cases)),
-        "retrieval_matrix": {k: v for k, v in matrix.items() if k not in ("rankings", "per_query_scores")},
+        "retrieval_matrix": {k: v for k, v in matrix.items() if k not in ("pool_rankings", "per_query_scores")},
         "modality_masking": ps.modality_masking(ctx, dev, reg, policy, 10),
     }
 
@@ -205,12 +205,25 @@ def patient_track(workdir: Path, protocol: dict[str, Any], out: Path, quick: boo
     result["failure_clusters"] = failure_clusters(dev_runs, funnel)
 
     # ---- annotation pool from the systems that actually ran ----------------------------
-    rankings = dict(matrix["rankings"])
+    ann = protocol["annotation"]
     eligible_cases = sorted(c for c, f in reg.cases.items() if reg.split.get(c) == reg.corpus_split
                             and policy.allows(f.access_scope))
     eligible = {t.query.query_id: [c for c in eligible_cases if reg.cases[c].patient_id != t.cluster] for t in dev}
-    pool, outside, procedure = annotation.build_review_pool(rankings, eligible, depth=10, outside_sample=5)
-    result["annotation_pool"] = {"procedure": procedure, "n_pool_tasks": len(pool), "n_outside_tasks": len(outside)}
+    review_tasks, provenance, procedure = annotation.build_review_pool(
+        dict(matrix["pool_rankings"]), eligible, depth=ann["pool_depth"],
+        outside_sample=ann["outside_pool_sample_per_query"])
+    # blinded tasks and their provenance are two files; both hold case identifiers and stay restricted
+    pool_dir = workdir / "restricted"
+    pool_dir.mkdir(parents=True, exist_ok=True)
+    for name, rows in (("review_pool_tasks.jsonl", review_tasks), ("review_pool_provenance.jsonl", provenance)):
+        (pool_dir / name).write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows), encoding="utf-8")
+    n_outside = int(procedure["n_outside_pool_tasks"] or 0)
+    result["annotation_pool"] = {
+        "procedure": procedure, "n_review_tasks": len(review_tasks), "n_pooled_tasks": len(review_tasks) - n_outside,
+        "n_outside_pool_tasks": n_outside, "retrieved_depth": matrix["pool_depth"],
+        "labels_produced": 0,
+        "files": "restricted/review_pool_tasks.jsonl (blinded) and restricted/review_pool_provenance.jsonl "
+                 "(system attribution and inclusion probabilities), in the work directory only"}
 
     # ---- decision: baseline versus candidate, paired by query, clustered by patient -----
     base, cand = matrix["per_query_scores"][cfg["baseline_recipe"]], matrix["per_query_scores"]["hybrid_rrf"]
@@ -251,7 +264,8 @@ def patient_track(workdir: Path, protocol: dict[str, Any], out: Path, quick: boo
         primary_labels_reviewed=False, completeness=comp, missing_mandatory=tuple(missing),
         unresolved_grader_disagreements=None,
         primary_metric=cfg["primary_metric"], retrieval_delta=delta, min_useful_gain=dec["min_useful_gain"],
-        protected_slices=slices, evidence_recall_adequate=None, latency_within_budget=None, frozen_bundles=False,
+        protected_slices=slices, win_tie_loss=wtl, evidence_recall_adequate=None, latency_within_budget=None,
+        frozen_bundles=False,
         boundaries_protected=result["data_quality"]["bundle_boundary"]["clean"], rollback_plan=False,
         task_cost="not measured (extractive generator: no model cost)",
         latency=f"retrieval p50 {_ms(latency.get(cfg['baseline_recipe']))} ms baseline, {_ms(latency.get('hybrid_rrf'))} ms "
@@ -497,7 +511,7 @@ def enterprise_track(workdir: Path, protocol: dict[str, Any], out: Path, quick: 
                                   "fabricated_citation", "designated_critical_error"),
         primary_labels_reviewed=False, completeness=comp, unresolved_grader_disagreements=None,
         primary_metric=metric, retrieval_delta=delta, min_useful_gain=dec["min_useful_gain"],
-        protected_slices=slices, frozen_bundles=False,
+        protected_slices=slices, win_tie_loss=decision.win_tie_loss(base, cand, clusters), frozen_bundles=False,
         boundaries_protected=(not result["change_propagation"]["leaking_changes"]
                               and result["concurrent_updates"]["correct"] == result["concurrent_updates"]["n_cases"]),
         rollback_plan=False,
@@ -861,6 +875,20 @@ def build_review_package(output_dir: Path, workdir: Path | None = None, quick: b
             "rule": "every package file is scanned for the record identifiers of both registries before anything "
                     "is written; one occurrence aborts the write.  The token-to-record mapping stays in the "
                     "restricted work directory (restricted/package_tokens.json).",
+        }
+        # data classes this run wrote, against the declared retention rules
+        written = {"restricted_evidence_mapping": work / "restricted" / "package_tokens.json",
+                   "review_pool": work / "restricted" / "review_pool_tasks.jsonl",
+                   "span_files": output_dir / "traces" / "patient_traces.jsonl",
+                   "tracking_store": work / "mlflow", "aggregate_results": output_dir}
+        declared = (protocol.get("data_controls") or {}).get("retention") or {}
+        results["data_controls"] = {
+            "retention_by_data_class": {name: declared.get(name) for name in written},
+            "classes_written": sorted(name for name, path in written.items() if path.exists()),
+            "classes_without_a_declared_retention": sorted(name for name in written if not declared.get(name)),
+            "status": "declared in protocol.yaml, proposed and unreviewed; not enforced by a store (none exists)",
+            "evidence_lookup": "RestrictedEvidenceStore.resolve needs an authorized principal and logs every attempt; "
+                               "nobody is authorized in this run and no token was resolved",
         }
         write_package(output_dir, results, cards, {"patient": (evidence, patient_decision),
                                                    "enterprise": (company_evidence, company_decision)},

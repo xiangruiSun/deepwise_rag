@@ -72,8 +72,18 @@ def test_the_patient_decision_is_limited_to_pipeline_readiness(package: dict[str
         assert "NOT signed" in memo and "UNASSIGNED" in memo
         assert f"**Decision: {decisions[track]['decision']}**" in memo
         for field in ("Baseline", "Candidate", "Absolute delta", "95% interval", "Assigned / evaluable",
+                      "Wins / ties / losses", "Concentration of the improvement",
                       "Strongest gain", "Worst slice", "Task cost", "Latency", "Accountable owner"):
             assert f"| {field}" in memo, field
+
+
+def test_the_memo_counts_wins_ties_and_losses_over_the_paired_units(package: dict[str, Any]) -> None:
+    for track in ("patient", "enterprise"):
+        inputs = package["results"][track]["decision_inputs"]
+        wtl, comp = inputs["win_tie_loss"], inputs["completeness"]
+        assert wtl["wins"] + wtl["ties"] + wtl["losses"] == wtl["n_pairs"] == comp["paired"]
+        memo = _text(package, f"decision_memo_{track}.md")
+        assert f"| {wtl['wins']} / {wtl['ties']} / {wtl['losses']} of {wtl['n_pairs']};" in memo
 
 
 def test_everything_that_needs_people_models_or_restricted_data_is_not_executed(package: dict[str, Any]) -> None:
@@ -267,6 +277,35 @@ def test_no_record_identifier_of_either_registry_is_in_any_package_file(package:
     row = next(r for r in package["results"]["release_checklist"]["rows"] if r["check"] == "privacy")
     otel = [package["results"][t]["validation_gaps"]["otel_export"].get("status") for t in ("patient", "enterprise")]
     assert row["status"] == ("not_measured" if "not_executed" in otel else "passed")
+
+
+def test_every_data_class_written_has_a_declared_retention(package: dict[str, Any]) -> None:
+    controls = package["results"]["data_controls"]
+    assert controls["classes_without_a_declared_retention"] == []
+    assert {"restricted_evidence_mapping", "review_pool", "span_files", "aggregate_results"} <= set(controls["classes_written"])
+    assert all(controls["retention_by_data_class"][name] for name in controls["classes_written"])
+    assert "proposed and unreviewed" in controls["status"] and "not enforced" in controls["status"]
+
+
+def test_the_review_pool_follows_the_declared_depth_and_stays_restricted(package: dict[str, Any]) -> None:
+    pool = package["results"]["patient"]["annotation_pool"]
+    procedure = pool["procedure"]
+    assert procedure["depth"] == package["results"]["protocol"]["annotation"]["pool_depth"] == 20
+    assert pool["retrieved_depth"] == 20 and pool["labels_produced"] == 0
+    assert pool["n_review_tasks"] == pool["n_pooled_tasks"] + pool["n_outside_pool_tasks"] == procedure["review_budget_tasks"]
+    assert 0 < pool["n_outside_pool_tasks"] <= 5 * procedure["n_queries"]
+    assert procedure["review_budget_tasks"] < procedure["naive_budget_tasks"]      # the union, not systems x depth
+    assert procedure["union_size_per_query"]["max"] >= 20
+    restricted = package["work"] / "restricted"
+    tasks = [json.loads(line) for line in (restricted / "review_pool_tasks.jsonl").read_text().splitlines()]
+    provenance = [json.loads(line) for line in (restricted / "review_pool_provenance.jsonl").read_text().splitlines()]
+    assert len(tasks) == len(provenance) == pool["n_review_tasks"]
+    assert all(set(t) & {"systems", "score", "rank", "outside_pool_sample"} == set() for t in tasks)   # blinded
+    assert all(t["relevance_grade"] is None and t["reviewer_id"] is None for t in tasks)             # nobody labelled
+    outside = [row for row in provenance if row.get("outside_pool_sample")]
+    assert len(outside) == pool["n_outside_pool_tasks"] and all(0 < row["inclusion_probability"] <= 1 for row in outside)
+    assert not (package["out"] / "review_pool_tasks.jsonl").exists()
+    assert "pool_rankings" not in package["results"]["patient"]["retrieval_matrix"]
 
 
 def test_binary_retrieval_measures_stand_beside_their_counts(package: dict[str, Any]) -> None:
