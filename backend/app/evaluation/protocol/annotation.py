@@ -253,7 +253,7 @@ def primary_labels(rows: list[dict[str, Any]], reviewed_sources: tuple[str, ...]
     kept: list[dict[str, Any]] = []
     excluded: Counter[str] = Counter()
     for row in rows:
-        source = row.get("label_source", "clinician")
+        source = row.get("label_source") or "undeclared"  # an undeclared source is never a reviewed one
         if source not in reviewed_sources:
             excluded[f"label_source:{source}"] += 1
         elif not isinstance(row.get("relevance_grade"), int):

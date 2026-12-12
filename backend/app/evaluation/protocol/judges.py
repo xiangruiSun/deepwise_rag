@@ -13,6 +13,7 @@ to score a system.
 
 from __future__ import annotations
 
+import random
 import re
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable
@@ -236,16 +237,18 @@ class Routing:
 
 
 def route(statements: Iterable[Statement], semantic: SemanticJudge | None = None,
-          semantic_calibrated: bool = False, audit_every: int = 0) -> Routing:
+          semantic_calibrated: bool = False, audit_rate: float = 0.0, seed: int = 13) -> Routing:
     """A semantic judge that has not passed calibration is not allowed to decide: its
-    statements go to the human queue instead."""
+    statements go to the human queue instead.  ``audit_rate`` sends that share of the
+    deterministically decided statements to a RANDOM audit (seeded per statement, so the draw
+    does not depend on the order of the statements)."""
     out = Routing()
     cheap = DeterministicJudge()
-    for index, statement in enumerate(statements):
+    for statement in statements:
         verdict = cheap.judge(statement)
         if verdict.verdict != ABSTAIN:
             out.deterministic.append(verdict)
-            if audit_every and index % audit_every == 0:
+            if audit_rate and random.Random(f"{seed}:{statement.statement_id}").random() < audit_rate:
                 out.human_queue.append({"statement_id": statement.statement_id, "reason": "random_audit"})
             continue
         if semantic is None or not semantic_calibrated:
