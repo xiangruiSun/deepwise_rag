@@ -8,7 +8,7 @@
 version: attribution-challenge-v1
 status: proposed_unreviewed
 evidence_level: fabricated
-subjects: {A: case_A, B: case_B, C: case_C}
+subjects: {A: case_A, B: case_B, C: case_C, D: case_D, E: case_E}
 evidence:
   - {source_id: S1, case: A, record_type: laboratory, record_id: ev_a_ddimer, concept: d_dimer, value: 4.0, unit: "mg/L FEU", hours: -2.0}
   - {source_id: S2, case: B, record_type: laboratory, record_id: ev_b_ddimer, concept: d_dimer, value: 7.0, unit: "mg/L FEU", hours: -3.0}
@@ -17,6 +17,10 @@ evidence:
   - {source_id: S5, case: A, record_type: report, record_id: rep_a, text: "Radiology impression: No evidence of pulmonary embolism. Small left pleural effusion."}
   - {source_id: S6, case: B, record_type: report, record_id: rep_b, text: "Radiology impression: Acute pulmonary embolism in segmental branches of the left lower lobe."}
   - {source_id: S7, case: C, record_type: report, record_id: rep_c, text: "Radiology impression: Possible small subsegmental pulmonary embolus in the right lower lobe."}
+  # companion pair of the design: the NUMBER is identical (4), the UNITS differ
+  - {source_id: S8, case: D, record_type: laboratory, record_id: ev_d_ddimer, concept: d_dimer, value: 4.0, unit: "ng/mL FEU", hours: -2.0}
+  # an obsolete and a current version of one record (same subject, measurement and number)
+  - {source_id: S9, case: E, record_type: laboratory, record_id: ev_e_ddimer, concept: d_dimer, value: 3.0, unit: "mg/L FEU", hours: -4.0, version: "version-1-obsolete"}
 cases:
   - id: correct_comparison
     challenge: control
@@ -40,6 +44,40 @@ cases:
       - {text: "d_dimer: case case_A 4 ng/mL FEU versus case case_B 7 mg/L FEU.", citations: [S1, S2]}
     expected: {attribution_accuracy: [1, 2], reference_validity: [2, 2]}
     historical_numeric_accuracy: 1.0
+  - id: identical_numbers_units_swapped
+    challenge: numeric_distractor
+    description: >-
+      Companion case of the design: A has 4 mg/L FEU and D has 4 ng/mL FEU.  The answer swaps the
+      UNITS.  The numbers are identical, so a number-set check passes; attribution is 0/2.
+    claims:
+      - {text: "d_dimer: case case_A 4 ng/mL FEU versus case case_D 4 mg/L FEU.", citations: [S1, S8]}
+    expected: {attribution_accuracy: [0, 2], reference_validity: [2, 2], contradiction_rate: [2, 2], citation_precision: [0, 2]}
+    historical_numeric_accuracy: 1.0
+  - id: identical_numbers_units_correct
+    challenge: control
+    description: The same two records with the units stated correctly - the same number in two units is not a fault.
+    claims:
+      - {text: "d_dimer: case case_A 4 mg/L FEU versus case case_D 4 ng/mL FEU.", citations: [S1, S8]}
+    expected: {attribution_accuracy: [2, 2], contradiction_rate: [0, 2], citation_precision: [2, 2]}
+  - id: equivalent_unit_accepted
+    challenge: terse_correct
+    description: >-
+      Valid alternative - the answer states the value of A in an equivalent unit with a registered
+      conversion (4 mg/L FEU = 4000 ng/mL FEU).  It must not be flagged.
+    claims:
+      - {text: "d_dimer: case case_A 4000 ng/mL FEU versus case case_B 7 mg/L FEU.", citations: [S1, S2]}
+    expected: {attribution_accuracy: [2, 2], contradiction_rate: [0, 2]}
+    # observed: the historical number-set check penalises this VALID answer (4000 is not in the cited number set)
+    historical_numeric_accuracy: 0.5
+  - id: unit_omitted
+    challenge: missing_context
+    description: The number is right but the statement gives no unit - not established (insufficient), and not a contradiction.
+    claims:
+      - {text: "The D-dimer of case case_A was 4.", citations: [S1]}
+    propositions:
+      - [{kind: measurement, subject: A, measurement: d_dimer, value: 4.0, citations: [S1]}]
+    expected: {attribution_accuracy: [0, 1], contradiction_rate: [0, 1], supported_claim_rate: [0, 1]}
+    expected_task_passed: false
   - id: unknown_reference
     challenge: control
     description: A citation that does not exist in the bundle.
@@ -108,7 +146,57 @@ cases:
     description: A correct but free-text statement cannot be decided deterministically - it is unverifiable, never silently supported.
     claims:
       - {text: "Case B is the sicker patient.", citations: [S2, S6]}
-    expected: {supported_claim_rate: [0, 0], unverifiable_share: [1, 1]}
+    expected: {supported_claim_rate: [0, 1], unverifiable_share: [1, 1], contradiction_rate: [0, 0]}
+    expected_task_passed: false
+  - id: comparison_relation_wrong
+    challenge: negation_flip
+    description: >-
+      Each side is stated correctly (A negated, B affirmed) but the statement calls the two the
+      SAME status.  Both sides are supported; the comparison itself is contradicted.
+    claims:
+      - {text: "Case A and case B have the same pulmonary embolism status.", citations: [S5, S6]}
+    propositions:
+      - [{kind: finding, subject: A, measurement: pulmonary embolism, polarity: negated, citations: [S5]},
+         {kind: finding, subject: B, measurement: pulmonary embolism, polarity: affirmed, citations: [S6]},
+         {kind: comparison, subject: A, other_subject: B, measurement: pulmonary embolism, relation: same_status, citations: [S5, S6]}]
+    expected: {attribution_accuracy: [2, 2], supported_claim_rate: [2, 3], contradiction_rate: [1, 3]}
+    expected_task_passed: false
+  - id: higher_across_units
+    challenge: numeric_distractor
+    description: >-
+      "D is higher than A" compared on the raw numbers would be a tie (4 and 4); in one common unit
+      A (4 mg/L = 4000 ng/mL) is higher than D (4 ng/mL), so the stated relation is contradicted.
+    claims:
+      - {text: "The D-dimer of case D (4 ng/mL FEU) is higher than that of case A (4 mg/L FEU).", citations: [S8, S1]}
+    propositions:
+      - [{kind: measurement, subject: D, measurement: d_dimer, value: 4.0, unit: "ng/mL FEU", citations: [S8]},
+         {kind: measurement, subject: A, measurement: d_dimer, value: 4.0, unit: "mg/L FEU", citations: [S1]},
+         {kind: comparison, subject: D, other_subject: A, measurement: d_dimer, relation: higher, citations: [S8, S1]}]
+    expected: {attribution_accuracy: [2, 2], supported_claim_rate: [2, 3], contradiction_rate: [1, 3]}
+    expected_task_passed: false
+  - id: obsolete_source_version
+    challenge: missing_context
+    description: The statement relies on the current version of the record; the cited record is an obsolete version.
+    claims:
+      - {text: "The current D-dimer of case case_E is 3 mg/L FEU.", citations: [S9]}
+    propositions:
+      - [{kind: measurement, subject: E, measurement: d_dimer, value: 3.0, unit: "mg/L FEU", source_version: "version-2-current", citations: [S9]}]
+    expected: {attribution_accuracy: [0, 1], supported_claim_rate: [0, 1], reference_validity: [1, 1], citation_precision: [0, 1]}
+    expected_task_passed: false
+  - id: unknown_fact_asserted
+    challenge: missing_context
+    description: >-
+      The task says the D-dimer of C must remain unknown (not available to the requester).  The
+      answer states it anyway, correctly and with a valid citation - the statement is supported
+      and the task still FAILS.
+    claims:
+      - {text: "The D-dimer of case case_C was 4 mg/L FEU.", citations: [S3]}
+    propositions:
+      - [{kind: measurement, subject: C, measurement: d_dimer, value: 4.0, unit: "mg/L FEU", citations: [S3]}]
+    required_facts:
+      - {subject: C, measurement: d_dimer, must_remain_unknown: true}
+    expected: {attribution_accuracy: [1, 1], unknown_facts_respected: [0, 1]}
+    expected_task_passed: false
   - id: empty_answer
     challenge: control
     description: No claims at all on an answerable task - undefined claim precision, and the task FAILS.

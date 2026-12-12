@@ -11,10 +11,10 @@ analyses.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
-from app.evaluation.retrieval_metrics import evaluate_query, gain
+from app.evaluation.retrieval_metrics import evaluate_query
 
 
 def distinct(ranked: Sequence[str]) -> list[str]:
@@ -55,7 +55,7 @@ def judged_pool_summary(ranked: Sequence[str], qrels: dict[str, int], k: int = 1
     }
 
 
-def unjudged_policy_comparison(per_query: dict[str, tuple[Sequence[str], dict[str, int]]], k: int = 10,
+def unjudged_policy_comparison(per_query: Mapping[str, tuple[Sequence[str], dict[str, int]]], k: int = 10,
                                threshold: int = 2) -> dict[str, Any]:
     """Zero-gain versus condensed handling of unjudged items, on the SAME queries.
 
@@ -107,7 +107,7 @@ def reference_ndcg(ranked: Sequence[str], qrels: dict[str, int], k: int) -> floa
     return dcg / idcg if idcg > 0 else None
 
 
-def cross_check_metrics(per_query: dict[str, tuple[Sequence[str], dict[str, int]]], k: int = 10, threshold: int = 2,
+def cross_check_metrics(per_query: Mapping[str, tuple[Sequence[str], dict[str, int]]], k: int = 10, threshold: int = 2,
                         tolerance: float = 1e-9) -> dict[str, Any]:
     """Compare the production metric functions with independent implementations — and with
     ``ir-measures`` when that package is importable (its definitions are aligned first: gain
@@ -138,7 +138,7 @@ def cross_check_metrics(per_query: dict[str, tuple[Sequence[str], dict[str, int]
             "consistent": not disagreements, "ir_measures": _ir_measures_check(per_query, k, threshold, tolerance)}
 
 
-def _ir_measures_check(per_query: dict[str, tuple[Sequence[str], dict[str, int]]], k: int, threshold: int,
+def _ir_measures_check(per_query: Mapping[str, tuple[Sequence[str], dict[str, int]]], k: int, threshold: int,
                        tolerance: float) -> dict[str, Any]:
     try:
         import ir_measures
@@ -288,8 +288,3 @@ def missingness_confound(ranked: Sequence[str], has_modality: dict[str, bool], q
     share = same / len(top) if top else None
     return {"k": k, "same_availability_share": share, "base_rate": base_rate,
             "excess_over_base_rate": None if share is None or base_rate is None else share - base_rate}
-
-
-def dcg_gain_table(max_grade: int = 3) -> dict[int, float]:
-    """The gain used everywhere: 2^grade - 1."""
-    return {g: gain(g) for g in range(max_grade + 1)}

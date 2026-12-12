@@ -27,6 +27,7 @@ from typing import Any
 
 from app.core.hashing import stable_hash
 
+
 # Attribute names follow the OpenTelemetry GenAI semantic conventions.  The conventions are
 # still evolving: the version a deployment adopts must be pinned in the run manifest.
 def _semconv_version() -> str:

@@ -15,8 +15,8 @@ Both optional packages are optional here too: without them a check returns
 
 from __future__ import annotations
 
-import os
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any

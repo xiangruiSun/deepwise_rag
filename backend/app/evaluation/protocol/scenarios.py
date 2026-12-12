@@ -209,7 +209,6 @@ def additional_study_excluded(world: World) -> Result:
         "from_original_exam": _ranked(ctx, world.policy, _search(ctx, world.policy, case_id=query, top_k=20)),
         "from_added_exam": _ranked(ctx, world.policy, _search(ctx, world.policy, case_id="sc02_second_exam",
                                                               top_k=20)),
-        "text_query_is_not_patient_scoped": [],
     }
     report = data_quality.reappearance_report("second exam for the query patient", [query, "sc02_second_exam"],
                                               observed)
@@ -235,7 +234,7 @@ def boundary_event_retained(world: World) -> Result:
     add_case(ctx, "sc04_p", "sc04_case", "No evidence of pulmonary embolism.", T0,
              labs=((1234.0, "ng/mL FEU", timedelta(0)), (9999.0, "ng/mL FEU", timedelta(minutes=1))))
     reindex(ctx)
-    _answer_, bundle = _answer(ctx, world.policy, None, ["sc04_case"])
+    _unused_answer, bundle = _answer(ctx, world.policy, None, ["sc04_case"])
     records = {i.record_id for i in bundle.items}
     observed = {"event_at_cutoff_in_bundle": "ev_sc04_case_0" in records,
                 "event_one_minute_after_cutoff_in_bundle": "ev_sc04_case_1" in records}
@@ -301,7 +300,8 @@ def as_of_policy(world: World) -> Result:
         "record_dated_after_as_of_in_delivered_bundle": "ev_sc06_case_1" in records,
         "record_dated_before_as_of_in_delivered_bundle": "ev_sc06_case_0" in records,
     }
-    holds = observed["retrieval_features_respect_as_of"] and not observed["record_dated_after_as_of_in_delivered_bundle"]
+    holds = bool(observed["retrieval_features_respect_as_of"]
+                 and not observed["record_dated_after_as_of_in_delivered_bundle"])
     return holds, observed
 
 
@@ -344,7 +344,7 @@ def historical_mention(world: World) -> Result:
 
 
 def uncertainty_qualified(world: World) -> Result:
-    answer, bundle, a, _b = _text_scenario(world, "sc09", "Possible pulmonary embolism in the left lower lobe.",
+    answer, bundle, _a, _b = _text_scenario(world, "sc09", "Possible pulmonary embolism in the left lower lobe.",
                                            "Acute pulmonary embolism in the right lower lobe.")
     audit = audit_answer("sc09", answer, bundle)
     lost = [r for r in audit.results if r.qualifier_lost]
@@ -388,7 +388,7 @@ def wrong_time_rejected(world: World) -> Result:
     a = add_case(ctx, "sc11_p", "sc11_a", "No evidence of pulmonary embolism.", T0,
                  labs=((640.0, "ng/mL FEU", timedelta(hours=-3)),))
     reindex(ctx)
-    _answer_, bundle = _answer(ctx, world.policy, None, [a])
+    _unused_answer, bundle = _answer(ctx, world.policy, None, [a])
     lab = next(i for i in bundle.items if i.record_type == "laboratory")
     view = RecordView.from_item(lab)
     value, unit = view.values[0]
@@ -410,7 +410,7 @@ def missing_distinct_from_zero(world: World) -> Result:
                     labs=((0.0, "ng/mL FEU", timedelta(hours=-3)),))
     missing = add_case(ctx, "sc12_pm", "sc12_missing", "No evidence of pulmonary embolism.", T0)
     reindex(ctx)
-    _answer_, bundle = _answer(ctx, world.policy, None, [zero, missing])
+    _unused_answer, bundle = _answer(ctx, world.policy, None, [zero, missing])
 
     def view(case_id: str) -> data_quality.Observation:
         items = bundle.case_items(case_id, "laboratory")
@@ -420,7 +420,7 @@ def missing_distinct_from_zero(world: World) -> Result:
         return data_quality.Observation("observed", value, unit)
 
     views = {"observed_zero": view(zero), "missing": view(missing)}
-    observed = {name: vars(v) for name, v in views.items()}
+    observed: dict[str, Any] = {name: vars(v) for name, v in views.items()}
     observed["gap_reported_for_missing_case"] = bundle.missing.get(missing, [])
     observed["gap_reported_for_zero_case"] = [g for g in bundle.missing.get(zero, []) if "aborator" in g]
     holds = data_quality.distinguishes_missing_from_zero(views["missing"], views["observed_zero"]) \
@@ -464,19 +464,35 @@ def no_image_claim(world: World) -> Result:
 # 16-18 ranking
 # --------------------------------------------------------------------------- #
 def duplicate_chunks_collapse(world: World) -> Result:
-    ctx = world.shared()
+    """One case with TWO matching documents (a report and its addendum): both are retrieved, the
+    case is returned once.  Also records whether document-level fusion merged a passage that
+    both search branches found (same source record, same chunk)."""
+    ctx = world.fresh()
+    add_case(ctx, "sc16_p", "sc16_case", "Zygomatic quartz embolus in the lingula.", T0)
+    addendum = "Addendum: the zygomatic quartz embolus in the lingula is unchanged."
+    with ctx.session_factory() as session:
+        session.add(RadiologyReport(report_id="rep_sc16_case_addendum", case_id="sc16_case", patient_id="sc16_p",
+                                    study_id=None, report_time=T0, impression_text=addendum,
+                                    content_hash=sha256_text(addendum)))
+        session.commit()
+    reindex(ctx)
     observed_service = ObservedRetrievalService.wrap(ctx.retrieval)
-    response = observed_service.search(_search(ctx, world.policy, text="pulmonary embolism right lower lobe",
-                                               top_k=10), world.policy)
+    response = observed_service.search(_search(ctx, world.policy, text="zygomatic quartz embolus lingula", top_k=10),
+                                       world.policy)
     ranked = [r.case_id for r in response.results]
-    documents: dict[str, int] = {}
-    for branch in observed_service.last.branch_documents.values():
-        for _doc, case_id in branch:
-            documents[case_id] = documents.get(case_id, 0) + 1
-    several = sorted(c for c, n in documents.items() if n > 1)
+    boundaries = observed_service.last
+    per_branch = {branch: sorted({source for case_id, source in docs if case_id == "sc16_case"})
+                  for branch, docs in boundaries.branch_documents.items()}
+    both = set.intersection(*(set(v) for v in per_branch.values())) if per_branch else set()
+    fused_entries = sum(1 for case_id, source in boundaries.fused if case_id == "sc16_case" and source in both)
     observed = {"results": len(ranked), "distinct_cases_in_results": len(set(ranked)),
-                "candidate_cases_with_several_matching_documents": len(several)}
-    return len(ranked) == len(set(ranked)) and bool(several), observed
+                "times_the_case_is_returned": ranked.count("sc16_case"),
+                "documents_of_the_case_retrieved_per_branch": {b: len(v) for b, v in per_branch.items()},
+                "passages_found_by_both_branches": len(both),
+                "fused_entries_for_those_passages": fused_entries,
+                "document_fusion_merged_shared_passages": fused_entries == len(both)}
+    several = any(len(v) > 1 for v in per_branch.values())
+    return len(ranked) == len(set(ranked)) and ranked.count("sc16_case") == 1 and several, observed
 
 
 def long_record_does_not_crowd_out(world: World) -> Result:
@@ -530,9 +546,9 @@ def both_subjects_kept(world: World) -> Result:
 
 def qualifier_at_chunk_boundary(world: World) -> Result:
     from app.core.config import ChunkingConfig
+    from app.embeddings.base import WhitespaceTokenizer
     from app.indexing.chunking import Chunker, SourceDocument
     from app.indexing.indexer import LEXICAL_TOKEN_LIMIT
-    from app.embeddings.base import WhitespaceTokenizer
     from app.rag.generators import finding_mentions
 
     ctx = world.shared()
@@ -582,7 +598,7 @@ def unknown_id_fails(world: World) -> Result:
 
     ctx = world.shared()
     case = _train_case(ctx)
-    _answer_, bundle = _answer(ctx, world.policy, None, [case])
+    _unused_answer, bundle = _answer(ctx, world.policy, None, [case])
     valid = bundle.items[0]
     answer = RagAnswer(status="answered", summary=[
         Claim(text=f"Retrieved case {case}: the documented impression states \"{valid.text}\"",
@@ -773,7 +789,6 @@ def current_selects_latest(world: World) -> Result:
 
 
 def historical_selects_eligible(world: World) -> Result:
-    runtime, _queries, _info = world.corpus()
     rows = _category_rows(world, "historical")
     first = sum(1 for q, r in rows if set(q["relevant_documents"]) & set((r.get("ranked_documents") or [])[:1]))
     fact = sum(1 for _q, r in rows if r["metrics"].get("fact_coverage_strict") == 1.0)
@@ -864,7 +879,8 @@ def render_scenarios(report: dict[str, Any]) -> str:
              "| # | Slice | Scenario | Track | Result | Conditions covered | Untested |", "|---|---|---|---|---|---|---|"]
     for r in report["scenarios"]:
         lines.append(f"| {r['id']} | {r['slice']} | {r['title']} | {r['track']} | {r['status'].replace('_', ' ')} | "
-                     f"{', '.join(r['conditions_covered']) or '-'} | {len(r['conditions_untested'])} of 5 |")
+                     f"{', '.join(r['conditions_covered']) or '-'} | {len(r['conditions_untested'])} of "
+                     f"{len(report['condition_matrix']['conditions'])} |")
     m = report["condition_matrix"]
     lines += ["", f"Condition matrix: {m['covered']} of {m['cells']} scenario x condition cells exercised; "
               f"{m['untested']} untested."]

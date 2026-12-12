@@ -329,7 +329,7 @@ def findings(results: dict[str, Any]) -> list[str]:
 def main_report(results: dict[str, Any], cards: dict[str, Scorecard], check: dict[str, Any]) -> str:
     p, e, ev, sc = results["patient"], results["enterprise"], results["evaluators"], results["scenarios"]
     d = results["decisions"]
-    pm, em = p["manifest"], e["manifest"]
+    pm = p["manifest"]
     cal = ev["judge_calibration"]
     matrix = p["retrieval_matrix"]
     gaps_p, gaps_e = p["validation_gaps"], e["validation_gaps"]
@@ -439,9 +439,30 @@ def main_report(results: dict[str, Any], cards: dict[str, Scorecard], check: dic
                 "yes, once" if s["held_out"] else "no"] for fam, s in p["risk_coverage"].items()]), "",
         "## 8. Data quality and leakage (patient track, fabricated)", "",
         table(["Check", "Result"], [
-            ["Source / canonical / chunk / index reconciliation",
-             f"consistent: {f(dq['reconciliation']['consistent'])}; indexed chunks per report index "
-             f"{json.dumps(dq['reconciliation']['indexed_chunks_per_report_index'], sort_keys=True)}"],
+            ["Source / canonical / chunk / index reconciliation, one per report index",
+             f"consistent: {f(dq['reconciliation']['consistent'])}; source view: "
+             f"{dq['reconciliation']['source_view']}; " + "; ".join(
+                 f"`{name}`: {r['n_source']} source, {r['n_canonical']} canonical, {r['n_chunks']} chunks, "
+                 f"{r['n_indexed']} indexed, orphan chunks {r['orphan_chunks']['count']}/{r['n_indexed']}, chunks "
+                 f"not indexed {r['chunks_not_indexed']['count']}, rejected but present "
+                 f"{r['rejected_but_present']['count']}" for name, r in dq["reconciliation"]["per_report_index"].items())],
+            ["Rejected source records by reason", json.dumps(dq["reconciliation"]["rejected_by_reason"],
+                                                             sort_keys=True)],
+            ["Accepted and rejected records, sampled and verified",
+             f"accepted: {dq['accepted_and_rejected_sample']['accepted']['problems']} problems in "
+             f"{dq['accepted_and_rejected_sample']['accepted']['sampled']} sampled of "
+             f"{dq['accepted_and_rejected_sample']['accepted']['population']}; rejected: "
+             f"{dq['accepted_and_rejected_sample']['rejected']['problems']} problems in "
+             f"{dq['accepted_and_rejected_sample']['rejected']['sampled']} sampled of "
+             f"{dq['accepted_and_rejected_sample']['rejected']['population']}"],
+            ["Text extraction (stored text versus source file)",
+             json.dumps({k: v for k, v in dq["text_extraction"].items() if k != "examples"}, sort_keys=True)],
+            ["Truncation (whole report versus encoder input limit)",
+             "; ".join(f"`{name}`: {t['documents_over_limit']} of {t['n_documents']} reports over {t['limit_tokens']} "
+                       f"tokens ({t['token_counting']})" for name, t in dq["truncation"].items()) or "not measured"],
+            ["Deletion propagation (one source report withdrawn, re-ingested, re-indexed)",
+             json.dumps({k: v for k, v in dq["deletion_propagation"].items() if k != "withdrawn_report"},
+                        sort_keys=True)],
             ["Units", json.dumps({k: v for k, v in dq["units"].items() if k != "examples"}, sort_keys=True)],
             ["Missingness by modality", json.dumps(dq["missingness_by_modality"], sort_keys=True)],
             ["Patient-level split grouping",
@@ -453,7 +474,14 @@ def main_report(results: dict[str, Any], cards: dict[str, Scorecard], check: dic
              f"{dq['fit_scope']['n_violations']} of {dq['fit_scope']['n_fitted_artifacts']}"],
             ["Delivered-bundle boundary (scope, same patient, time, forbidden kinds)",
              f"{sum(dq['bundle_boundary']['violations_by_kind'].values())} violations in "
-             f"{dq['bundle_boundary']['n_items']} items of {dq['bundle_boundary']['n_bundles']} bundles"],
+             f"{dq['bundle_boundary']['n_items']} items of {dq['bundle_boundary']['n_bundles']} bundles "
+             f"({dq['bundle_boundary']['runs_without_a_checked_bundle']} of {dq['bundle_boundary']['n_runs']} runs "
+             "had no bundle to check)"],
+            ["Separate switch: candidate must already exist by the query date",
+             f"{dq['bundle_boundary']['candidates_later_than_query_date']['n']} of "
+             f"{dq['bundle_boundary']['candidates_later_than_query_date']['n_items']} delivered items belong to a "
+             "candidate case later than the query case (not a violation of the report-available task; a "
+             "retrospective split cannot substantiate a historical deployment simulation)"],
             ["Post-cutoff records present in the registry (must never be delivered)",
              dq["post_cutoff_records_in_registry"]]]), "",
     ]

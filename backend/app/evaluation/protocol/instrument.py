@@ -9,9 +9,8 @@ boundary with tokenised evidence references, so a reviewer can find the first lo
 
 from __future__ import annotations
 
-import time
-
 import copy
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -36,6 +35,9 @@ class StageBoundaries:
     """Identifiers that survived each retrieval boundary, in the order actually produced."""
 
     branch_documents: dict[str, list[tuple[str, str]]] = field(default_factory=dict)  # branch -> [(case, source)]
+    # branch -> [(document id, source id, chunk index)]: the SAME passage found by two branches
+    # can only be merged by document-level fusion when both carry the same document id
+    branch_passages: dict[str, list[tuple[str, str, int]]] = field(default_factory=dict)
     fused: list[tuple[str, str]] = field(default_factory=list)
     reranked: list[tuple[str, str]] = field(default_factory=list)
     aggregated_cases: list[str] = field(default_factory=list)
@@ -44,6 +46,17 @@ class StageBoundaries:
 
     def branch_cases(self, branch: str) -> list[str]:
         return _unique([case for case, _source in self.branch_documents.get(branch, [])])
+
+    def shared_passages(self) -> dict[str, int]:
+        """Passages (source record, chunk) found by EVERY branch, and how many of them the
+        branches hold under one common document id (only those can be merged by fusion)."""
+        if len(self.branch_passages) < 2:
+            return {"passages_found_by_all_branches": 0, "of_which_share_one_document_id": 0}
+        passages = [{(s, c) for _d, s, c in docs} for docs in self.branch_passages.values()]
+        shared = set.intersection(*passages)
+        ids = [{(s, c): d for d, s, c in docs} for docs in self.branch_passages.values()]
+        same_id = sum(1 for key in shared if len({m[key] for m in ids}) == 1)
+        return {"passages_found_by_all_branches": len(shared), "of_which_share_one_document_id": same_id}
 
     def union_cases(self) -> list[str]:
         return _unique([case for docs in self.branch_documents.values() for case, _source in docs])
@@ -79,6 +92,8 @@ class ObservedRetrievalService(RetrievalService):
     def _fuse_documents(self, state: Any, branch_docs: dict[str, list[RetrievedDocument]]) -> list[RetrievedDocument]:
         self.last.branch_documents = {name: [(d.case_id, d.source_id) for d in docs]
                                       for name, docs in branch_docs.items()}
+        self.last.branch_passages = {name: [(d.document_id, d.source_id, d.chunk_index) for d in docs]
+                                     for name, docs in branch_docs.items()}
         fused = super()._fuse_documents(state, branch_docs)
         self.last.fused = [(d.case_id, d.source_id) for d in fused]
         return fused
@@ -174,10 +189,11 @@ def trace_patient_request(rag: RagPipeline, observed: ObservedRetrievalService, 
             used = [k for k in keys if k in latency]
             if not used and operation not in ("query_representation", "case_ranking"):
                 continue  # this recipe has no such stage
+            semantic: dict[str, Any] = {"gen_ai.operation.name": "retrieval",
+                                        "gen_ai.data_source.id": response.recipe_id}
             recorder.record(trace_id, operation, task_id, round(sum(latency[k] for k in used), 3),
                             stage_refs.get(operation, []), component="retrieval", recipe_id=response.recipe_id,
-                            recipe_hash=response.recipe_hash, **{"gen_ai.operation.name": "retrieval",
-                                                                 "gen_ai.data_source.id": response.recipe_id},
+                            recipe_hash=response.recipe_hash, **semantic,
                             n_refs=len(stage_refs.get(operation, [])),
                             eligible_cases=response.total_eligible_cases)
 
@@ -201,13 +217,14 @@ def trace_patient_request(rag: RagPipeline, observed: ObservedRetrievalService, 
     if raw is not None and bundle is not None:
         sources = bundle.by_source_id()
         cited = _unique([sources[s].record_id for c in raw.claims() for s in c.citations if s in sources])
+        generation: dict[str, Any] = {
+            "gen_ai.operation.name": "generate_content",
+            "gen_ai.provider.name": str(meta.get("backend") or capture.config.backend),
+            "gen_ai.request.model": str(meta.get("model") or capture.config.model)}
         span = recorder.record(trace_id, "generation", task_id, stage_ms.get("generation"),
                                refs(_unique([sources[s].case_id for c in raw.claims() for s in c.citations
                                              if s in sources]), cited),
-                               component="rag.generator", claims=len(raw.claims()),
-                               **{"gen_ai.operation.name": "generate_content",
-                                  "gen_ai.provider.name": str(meta.get("backend") or capture.config.backend),
-                                  "gen_ai.request.model": str(meta.get("model") or capture.config.model)})
+                               component="rag.generator", claims=len(raw.claims()), **generation)
         span.usage = {"input_tokens": float(meta.get("input_tokens") or 0),
                       "output_tokens": float(meta.get("output_tokens") or 0)}
     delivered_records = _unique([c.record_id for c in answer.citations])

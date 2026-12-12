@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.evaluation.protocol.evidence import EVIDENCE_LEVELS, EvidenceLevel, Track
+from app.evaluation.statistics import SAFETY_GATES, select_configuration
 
 BLOCK, HOLD = "Block", "Hold"
 ADVANCE_RETRIEVAL, ADVANCE_GENERATION, ADVANCE_END_TO_END = "Advance retrieval", "Advance generation", \
@@ -71,6 +72,59 @@ def completeness(assigned: list[str], baseline: dict[str, float | None], candida
         "min_paired_share": min_paired_share, "sufficient": share is not None and share >= min_paired_share,
         "paired_units": paired,
     }
+
+
+def missing_mandatory_evidence(run: dict[str, Any], min_faithfulness: float | None = None,
+                               latency_constrained: bool = True) -> list[str]:
+    """Mandatory fidelity, safety and latency evidence a run does NOT carry.
+
+    The historical ``select_configuration`` treats a gate that was never measured like a
+    passed gate, skips the faithfulness floor when no faithfulness was measured and skips the
+    latency constraint when a latency is missing.  Here each of those is named."""
+    missing = [f"safety gate '{g}' not measured" for g in SAFETY_GATES if run.get("gates", {}).get(g) is None]
+    if min_faithfulness is not None and run.get("faithfulness") is None:
+        missing.append("faithfulness not measured (a minimum is declared)")
+    if latency_constrained and not run.get("p95_latency_ms"):
+        missing.append("p95 latency not measured (a latency constraint is declared)")
+    return missing
+
+
+def guarded_selection(runs: list[dict[str, Any]], baseline_id: str, per_query: dict[str, dict[str, float | None]],
+                      assigned: list[str], metric: str = "ndcg@10", max_latency_ratio: float = 5.0,
+                      min_faithfulness: float | None = None, min_paired_share: float = 0.9,
+                      samples: int = 2000, seed: int = 13) -> dict[str, Any]:
+    """The evidence-completeness check BEFORE candidates are ranked.
+
+    Every run is checked for mandatory evidence and for paired coverage against the baseline
+    over the ASSIGNED queries.  A run with incomplete evidence is put on HOLD and is not
+    ranked; when the baseline itself is incomplete nothing is selected.  The complete runs are
+    then ranked by the unchanged historical ``select_configuration``."""
+    by_id = {r["experiment_id"]: r for r in runs}
+    if baseline_id not in by_id:
+        raise ValueError(f"baseline experiment '{baseline_id}' not found among runs")
+    checks: dict[str, Any] = {}
+    complete: list[dict[str, Any]] = []
+    for run in runs:
+        exp_id = run["experiment_id"]
+        missing = missing_mandatory_evidence(run, min_faithfulness)
+        comp = completeness(assigned, per_query.get(baseline_id, {}), per_query.get(exp_id, {}), min_paired_share)
+        comp.pop("paired_units")
+        if not comp["sufficient"]:
+            missing.append(f"insufficient paired coverage: {comp['paired']}/{comp['assigned']}")
+        checks[exp_id] = {"missing_mandatory": missing, "completeness": comp, "status": "hold" if missing else "complete"}
+        if not missing:
+            complete.append(run)
+    held = sorted(e for e, c in checks.items() if c["status"] == "hold")
+    if baseline_id in held:
+        return {"status": HOLD, "selected": None, "held": held, "evidence": checks, "selection": None,
+                "rationale": "the baseline lacks mandatory evidence: no candidate can be compared against it"}
+    selection = select_configuration(complete, baseline_id, per_query, metric, max_latency_ratio, min_faithfulness,
+                                     samples, seed)
+    return {"status": HOLD if held else "ranked", "selected": selection["selected"], "held": held,
+            "evidence": checks, "selection": selection,
+            "rationale": (selection["rationale"] if not held else
+                          f"{len(held)} run(s) lack mandatory evidence and were not ranked; among the complete "
+                          f"runs: {selection['rationale']}")}
 
 
 # --------------------------------------------------------------------------- #
@@ -310,8 +364,10 @@ def decide(e: DecisionEvidence) -> Decision:
     if not e.rollback_plan:
         unmet[ADVANCE_END_TO_END].append("no reproducible rollback plan")
 
-    # pipeline readiness: the machinery ran, completely, and found no critical error
-    pipeline_ready = not not_checked and e.completeness is not None and not e.missing_mandatory
+    # pipeline readiness: the machinery ran, completely, found no critical error and left no
+    # reproducible finding undecided
+    pipeline_ready = (not not_checked and e.completeness is not None and not e.missing_mandatory
+                      and not e.open_findings)
     if holds:
         return Decision(HOLD, scope, holds, unmet, pipeline_ready=pipeline_ready)
     for name in (ADVANCE_END_TO_END, ADVANCE_GENERATION, ADVANCE_RETRIEVAL):

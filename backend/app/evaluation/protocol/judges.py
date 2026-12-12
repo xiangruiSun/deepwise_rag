@@ -101,7 +101,7 @@ class DeterministicJudge:
 
 
 _TOKEN = re.compile(r"[a-z0-9.]+")
-_STOP = frozenset("the a an of in is are was and or to for with on at by case".split())
+_STOP = frozenset(["the", "a", "an", "of", "in", "is", "are", "was", "and", "or", "to", "for", "with", "on", "at", "by", "case"])
 
 
 class LexicalOverlapJudge:
@@ -160,7 +160,7 @@ def calibrate(judge: SemanticJudge, statements: Iterable[Statement]) -> dict[str
                                          judge_version=getattr(judge, "version", "")))
     decided = [(s, v) for s, v in zip(rows, verdicts, strict=True) if v.verdict != ABSTAIN]
     pairs = [(str(s.expected), v.verdict) for s, v in decided]
-    confusion = {e: {o: 0 for o in VERDICTS} for e in VERDICTS}
+    confusion = {e: dict.fromkeys(VERDICTS, 0) for e in VERDICTS}
     for expected, observed in pairs:
         confusion[expected][observed] += 1
     per_class: dict[str, dict[str, Any]] = {}

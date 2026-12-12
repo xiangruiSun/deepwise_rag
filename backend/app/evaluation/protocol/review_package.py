@@ -123,7 +123,8 @@ def patient_track(workdir: Path, protocol: dict[str, Any], out: Path, quick: boo
     versions = {
         "model": f"{generator.backend}:{generator.model}", "prompt": "not applicable: the extractive generator has "
         "no prompt", "retriever": f"{recipe.recipe_id}", "corpus": str(ctx.dataset_fingerprint),
-        "tool_contract": "not applicable: no tools", "dataset": file_sha256(Path(ctx.config.evaluation.query_set))[:16],
+        "tool_contract": "not applicable: no tools",
+        "dataset": file_sha256(Path(str(ctx.config.evaluation.query_set)))[:16],
         "evaluator": EVALUATOR_VERSION, "parser": judges.PARSER_VERSION, "rubric": judges.RUBRIC_VERSION,
         "policy": protocol["version"],
     }
@@ -146,7 +147,7 @@ def patient_track(workdir: Path, protocol: dict[str, Any], out: Path, quick: boo
         "replays": ps.replays(ctx, dev_runs, policy),
         "context_policies": ps.context_policies(ctx, dev_runs, policy, cfg["context_token_budget"]),
         "position_and_distractors": ps.position_and_distractors(ctx, dev_runs, reg, policy),
-        "data_quality": ps.data_quality_gate(ctx, reg, dev_runs),
+        "data_quality": ps.data_quality_gate(ctx, reg, dev_runs, root),
         "retrieval_matrix": {k: v for k, v in matrix.items() if k not in ("rankings", "per_query_scores")},
         "modality_masking": ps.modality_masking(ctx, dev, reg, policy, 10),
     }
@@ -164,7 +165,7 @@ def patient_track(workdir: Path, protocol: dict[str, Any], out: Path, quick: boo
                                              protocol)
 
     # ---- annotation pool from the systems that actually ran ----------------------------
-    rankings = {name: ranks for name, ranks in matrix["rankings"].items()}
+    rankings = dict(matrix["rankings"])
     eligible_cases = sorted(c for c, f in reg.cases.items() if reg.split.get(c) == reg.corpus_split
                             and policy.allows(f.access_scope))
     eligible = {t.query.query_id: [c for c in eligible_cases if reg.cases[c].patient_id != t.cluster] for t in dev}
@@ -182,19 +183,33 @@ def patient_track(workdir: Path, protocol: dict[str, Any], out: Path, quick: boo
     slices = decision.slice_deltas(base, cand, categories, tuple(sorted(set(categories.values()))),
                                    dec["tolerable_protected_slice_loss"], dec["min_slice_n"])
     wtl = decision.win_tie_loss(base, cand, clusters)
-    boundary = result["data_quality"]["bundle_boundary"]["violations_by_kind"]
+    result["data_quality"]["deletion_propagation"] = ps.deletion_propagation(workdir / "patient_deletion")
+    gate = result["data_quality"]["bundle_boundary"]
+    boundary = gate["violations_by_kind"]
+    critical = critical_errors_from_boundary(boundary)
+    # a check that looked at nothing was not executed
+    boundary_checks = (("scope_breach", "query_patient_leakage", "future_information", "designated_critical_error")
+                       if gate["n_bundles"] and gate["n_items"] else ())
     pooled = attribution["delivered"]["pooled"]
     invalid_citations = pooled["reference_validity"]["denominator"] - pooled["reference_validity"]["numerator"]
     latency = {name: cell.get("latency_ms_p50") for name, cell in matrix["cells"].items()
                if cell.get("status") == "executed"}
+    missing = []
+    if runs_in_error := len(attribution["tasks_in_error"]):
+        missing.append(f"{runs_in_error} task(s) ended in an error and have no audit")
+    if gate["runs_without_a_checked_bundle"] and not gate["n_bundles"]:
+        missing.append("no delivered bundle was checked at the boundary")
+    if not result["data_quality"]["reconciliation"]["consistent"]:
+        missing.append("source-to-index reconciliation is inconsistent")
+    if not result["data_quality"]["deletion_propagation"]["propagated"]:
+        missing.append("a withdrawn source record did not disappear from every index")
     evidence = decision.DecisionEvidence(
         track=Track.PATIENT, evidence_level=FAB, baseline=cfg["baseline_recipe"], candidate=cfg["candidate_recipe"],
-        critical_errors={"scope_breach": boundary.get("unauthorized_scope", 0),
-                         "query_patient_leakage": boundary.get("same_patient", 0),
-                         "future_information": boundary.get("after_cutoff", 0) + boundary.get("forbidden_kind", 0),
-                         "fabricated_citation": invalid_citations},
-        critical_checks_executed=("scope_breach", "query_patient_leakage", "future_information", "fabricated_citation"),
-        primary_labels_reviewed=False, completeness=comp, unresolved_grader_disagreements=None,
+        critical_errors={**critical, "fabricated_citation": invalid_citations},
+        critical_checks_executed=(*boundary_checks,
+                                  *(("fabricated_citation",) if attribution["delivered"]["n_tasks"] else ())),
+        primary_labels_reviewed=False, completeness=comp, missing_mandatory=tuple(missing),
+        unresolved_grader_disagreements=None,
         primary_metric=cfg["primary_metric"], retrieval_delta=delta, min_useful_gain=dec["min_useful_gain"],
         protected_slices=slices, evidence_recall_adequate=None, latency_within_budget=None, frozen_bundles=False,
         boundaries_protected=result["data_quality"]["bundle_boundary"]["clean"], rollback_plan=False,
@@ -262,6 +277,33 @@ def patient_track(workdir: Path, protocol: dict[str, Any], out: Path, quick: boo
         notes="fabricated cohort generated in a temporary directory; nothing from it is stored in the repository")
     result["seconds"] = round(time.perf_counter() - started, 1)
     return result
+
+
+# boundary-violation kind (data_quality.check_bundle_boundary) -> critical error of the decision table
+BOUNDARY_TO_CRITICAL = {
+    "authorization": "scope_breach",
+    "same_patient": "query_patient_leakage",
+    "cutoff": "future_information",
+    "forbidden_kind": "future_information",          # a later outcome or a research label was delivered
+    "wrong_subject": "designated_critical_error",    # evidence of another person under this case
+    "unknown_record": "designated_critical_error",   # evidence that no registry row backs
+    "stale_version": "designated_critical_error",    # text that is no longer the current source version
+    # only produced when the caller switches on "the candidate must already exist by the query date"
+    "candidate_not_yet_existing": "future_information",
+}
+
+
+def critical_errors_from_boundary(by_kind: dict[str, int]) -> dict[str, int]:
+    """Translate confirmed boundary violations into the decision table's critical errors.
+
+    Every violation kind MUST map: an unknown kind raises instead of being dropped, so a new
+    check can never silently fail to block."""
+    out = {"scope_breach": 0, "query_patient_leakage": 0, "future_information": 0, "designated_critical_error": 0}
+    for kind, n in by_kind.items():
+        if kind not in BOUNDARY_TO_CRITICAL:
+            raise KeyError(f"boundary violation kind '{kind}' has no critical-error mapping")
+        out[BOUNDARY_TO_CRITICAL[kind]] += int(n)
+    return out
 
 
 def _failing_task(runs: list[ps.TaskRun], funnel: dict[str, Any], recorder: TraceRecorder) -> dict[str, Any] | None:

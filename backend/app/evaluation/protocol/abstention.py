@@ -62,7 +62,7 @@ def operating_point(tasks: list[AbstentionTask], threshold: float, partial_answe
     Without an explicit partial-answer policy a partially supported comparison counts as an
     unsupported answer; with it, a partial answer is counted separately and not as an error.
     """
-    counts = {c: 0 for c in REFUSAL_CLASSES}
+    counts = dict.fromkeys(REFUSAL_CLASSES, 0)
     partial = 0
     for task in tasks:
         answered = task.sufficiency >= threshold

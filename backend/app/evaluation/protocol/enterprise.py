@@ -455,11 +455,12 @@ def record_traces(rows: list[dict[str, Any]], recorder: TraceRecorder, strategy:
             used = [k for k in keys if k in timings]
             if not used:
                 continue
+            semantic: dict[str, Any] = {
+                "gen_ai.operation.name": "generate_content" if operation == "generation" else "retrieval",
+                "gen_ai.data_source.id": row.get("index_version")}
             span = recorder.record(trace_id, operation, task_id, round(sum(timings[k] for k in used), 3),
                                    store.tokens("document", refs.get(operation, [])), component="corpus.service",
-                                   strategy=strategy, index_version=row.get("index_version"),
-                                   **{"gen_ai.operation.name": "generate_content" if operation == "generation"
-                                      else "retrieval", "gen_ai.data_source.id": row.get("index_version")})
+                                   strategy=strategy, index_version=row.get("index_version"), **semantic)
             if operation == "generation":
                 usage = row.get("usage") or {}
                 span.usage = {"input_tokens": float(usage.get("prompt_tokens") or 0),

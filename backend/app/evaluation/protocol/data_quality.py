@@ -8,7 +8,8 @@ Three rates use the denominators the design names:
 
 * orphan chunks / indexed chunks,
 * records with invalid units / applicable measurements,
-* stale versions visible / updates.
+* stale versions visible / updates (both sides count RECORDS: an updated record whose
+  obsolete version is still searchable is one stale record, however many chunks it has).
 """
 
 from __future__ import annotations
@@ -41,8 +42,10 @@ class Reconciliation:
     duplicate_joins: list[str] = field(default_factory=list)
     orphan_chunks: list[str] = field(default_factory=list)
     chunks_not_indexed: list[str] = field(default_factory=list)
-    stale_indexed: list[str] = field(default_factory=list)
+    stale_indexed: list[str] = field(default_factory=list)       # index rows holding an obsolete version
+    stale_records: list[str] = field(default_factory=list)       # the records those rows belong to
     deleted_but_indexed: list[str] = field(default_factory=list)
+    rejected_but_present: list[str] = field(default_factory=list)  # refused records that still exist downstream
     rejected_by_reason: dict[str, int] = field(default_factory=dict)
 
     @property
@@ -51,13 +54,14 @@ class Reconciliation:
 
     @property
     def stale_visible_rate(self) -> float | None:
-        return len(self.stale_indexed) / self.n_updates if self.n_updates else None
+        """Updated records with an obsolete version still searchable / updated records."""
+        return len(self.stale_records) / self.n_updates if self.n_updates else None
 
     @property
     def consistent(self) -> bool:
         return not (self.source_without_canonical or self.canonical_without_source or self.duplicate_joins
                     or self.orphan_chunks or self.chunks_not_indexed or self.stale_indexed
-                    or self.deleted_but_indexed)
+                    or self.deleted_but_indexed or self.rejected_but_present)
 
     def as_dict(self, examples: int = 5) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -68,7 +72,7 @@ class Reconciliation:
         }
         for name in ("source_without_canonical", "canonical_without_source", "canonical_without_chunks",
                      "duplicate_joins", "orphan_chunks", "chunks_not_indexed", "stale_indexed",
-                     "deleted_but_indexed"):
+                     "stale_records", "deleted_but_indexed", "rejected_but_present"):
             values = getattr(self, name)
             out[name] = {"count": len(values), "examples": values[:examples]}
         return out
@@ -83,8 +87,10 @@ def reconcile(source: Iterable[Mapping[str, Any]], canonical: Iterable[Mapping[s
     ``canonical``: ``{"id", "source_id", "version", "deleted"}``;
     ``chunks``:    ``{"id", "parent_id", "version"}`` derived from canonical records;
     ``indexed``:   ``{"id", "parent_id", "version"}`` what a search can actually return;
-    ``rejected``:  ``{"id", "reason"}`` records the pipeline refused (sampled as well: a
-    rejected record that still reached the index is an orphan).
+    ``rejected``:  ``{"id", "reason"}`` records the pipeline refused.  They are checked as
+    well: a refused record that is nevertheless canonical or searchable is reported in
+    ``rejected_but_present``.  A row with ``"keeps_id": True`` refuses a DUPLICATE of a record
+    whose first occurrence stays valid, so its id may legitimately exist downstream.
     """
     out = Reconciliation()
     source_ids = [str(r["id"]) for r in source]
@@ -93,7 +99,8 @@ def reconcile(source: Iterable[Mapping[str, Any]], canonical: Iterable[Mapping[s
     index_rows = list(indexed)
     out.n_source, out.n_canonical, out.n_chunks, out.n_indexed = (
         len(source_ids), len(canon), len(chunk_rows), len(index_rows))
-    out.rejected_by_reason = dict(Counter(str(r.get("reason", "unspecified")) for r in rejected))
+    rejected_rows = list(rejected)
+    out.rejected_by_reason = dict(Counter(str(r.get("reason", "unspecified")) for r in rejected_rows))
 
     by_source: dict[str, list[str]] = defaultdict(list)
     for row in canon:
@@ -119,7 +126,57 @@ def reconcile(source: Iterable[Mapping[str, Any]], canonical: Iterable[Mapping[s
         elif row.get("version") is not None and parent.get("version") is not None \
                 and row["version"] != parent["version"]:
             out.stale_indexed.append(str(row["id"]))
+            if str(row["parent_id"]) not in out.stale_records:
+                out.stale_records.append(str(row["parent_id"]))
+    downstream = set(canon_by_id) | {str(r["parent_id"]) for r in index_rows}
+    out.rejected_but_present = sorted({str(r["id"]) for r in rejected_rows
+                                       if r.get("id") is not None and not r.get("keeps_id")
+                                       and str(r["id"]) in downstream})
     return out
+
+
+def sample_records(accepted: Iterable[Mapping[str, Any]], rejected: Iterable[Mapping[str, Any]],
+                   check_accepted: Callable[[Mapping[str, Any]], str | None],
+                   check_rejected: Callable[[Mapping[str, Any]], str | None], n: int = 20, seed: int = 0,
+                   ) -> dict[str, Any]:
+    """Sample BOTH accepted and rejected records and verify each sampled one.
+
+    ``check_*`` returns ``None`` when the record is as it should be (an accepted record is
+    present and faithful; a rejected record is absent and its reason holds) or a short problem
+    description.  The sample is seeded; when there are at most ``n`` records all are checked."""
+    import random
+
+    rng = random.Random(seed)
+
+    def audit(rows: Iterable[Mapping[str, Any]], check: Callable[[Mapping[str, Any]], str | None]) -> dict[str, Any]:
+        population = sorted(rows, key=lambda r: str(r.get("id")))
+        sample = population if len(population) <= n else rng.sample(population, n)
+        problems = [{"id": r.get("id"), "problem": problem} for r in sample if (problem := check(r)) is not None]
+        return {"population": len(population), "sampled": len(sample), "problems": len(problems),
+                "examples": problems[:5]}
+
+    ok, refused = audit(accepted, check_accepted), audit(rejected, check_rejected)
+    return {"accepted": ok, "rejected": refused, "seed": seed, "clean": not (ok["problems"] or refused["problems"])}
+
+
+def text_extraction_audit(pairs: Iterable[tuple[str, str, str]]) -> dict[str, Any]:
+    """Does the stored text equal the source text?  ``pairs``: ``(id, source text, stored text)``.
+
+    Three outcomes are separated: identical; identical after collapsing whitespace (a
+    documented, harmless normalisation); different (words were lost, added or changed)."""
+    identical = whitespace_only = 0
+    different: list[str] = []
+    n = 0
+    for record_id, source_text, stored_text in pairs:
+        n += 1
+        if source_text == stored_text:
+            identical += 1
+        elif " ".join(source_text.split()) == " ".join(stored_text.split()):
+            whitespace_only += 1
+        else:
+            different.append(record_id)
+    return {"n_records": n, "identical": identical, "identical_after_whitespace_normalisation": whitespace_only,
+            "different": len(different), "examples": different[:5], "clean": not different}
 
 
 # --------------------------------------------------------------------------- #

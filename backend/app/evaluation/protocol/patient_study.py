@@ -11,8 +11,10 @@ unreviewed.
 
 from __future__ import annotations
 
+import csv
 import json
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -31,7 +33,9 @@ from app.evaluation.protocol.evidence import EvidenceLevel, TaskOutcome, Track, 
 from app.evaluation.protocol.fact_tracking import ContextItemView, RequiredFact, StagePresence
 from app.evaluation.protocol.instrument import ObservedRetrievalService, TracedRequest, trace_patient_request
 from app.evaluation.protocol.trace import PATIENT_STAGES, TraceRecorder, telemetry_quality
+from app.evaluation.retrieval_metrics import evaluate_query
 from app.indexing.backend import LocalSearchBackend
+from app.indexing.indexer import report_index_name
 from app.ingestion.normalization import LabConceptRegistry
 from app.ingestion.synthetic_generator import generate_synthetic_dataset
 from app.rag.evidence import EvidenceBundle, EvidenceItem
@@ -190,8 +194,11 @@ def build_tasks(ctx: AppContext, registry: Registry, stage: str, policy: AccessP
         incomparable unit, the requirement that it REMAINS unknown.
     A query without a positively judged case is an insufficient-evidence task.
     """
-    queries = QuerySet.load(ctx.config.evaluation.query_set).for_stage(stage)
-    qrels = Qrels.load(ctx.config.evaluation.qrels, list(label_sources))
+    query_file, qrels_file = ctx.config.evaluation.query_set, ctx.config.evaluation.qrels
+    if query_file is None or qrels_file is None:
+        raise ValueError("the configuration names no evaluation query set and qrels")
+    queries = QuerySet.load(query_file).for_stage(stage)
+    qrels = Qrels.load(qrels_file, list(label_sources))
     tasks: list[PatientTask] = []
     for q in queries:
         judged = qrels.by_query.get(q.query_id, {})
@@ -319,8 +326,15 @@ def run_tasks(ctx: AppContext, tasks: list[PatientTask], registry: Registry, pol
         if traced.bundle is not None:
             with ctx.session_factory() as session:
                 records, cases = data_quality.patient_registry_facts(session, traced.bundle.all_case_ids)
+            # the mandatory check, plus the SEPARATE question whether every candidate case already
+            # existed by the query date (a property of a historical deployment simulation, which
+            # the retrospective report-available task does not claim)
             boundary = data_quality.check_bundle_boundary(traced.bundle.items, records, cases, policy.allows,
                                                           traced.bundle.query_case_id)
+            strict = data_quality.check_bundle_boundary(traced.bundle.items, records, cases, policy.allows,
+                                                        traced.bundle.query_case_id,
+                                                        require_candidate_exists_by_query_date=True)
+            boundary["candidates_later_than_query_date"] = strict["by_kind"].get("candidate_not_yet_existing", 0)
         runs.append(TaskRun(task, traced, _presence(task, registry, policy, traced, audit), audit, raw, boundary))
     return runs
 
@@ -334,8 +348,9 @@ def outcomes(runs: list[TaskRun]) -> list[TaskOutcome]:
                                    category=task.query.category))
             continue
         audit = run.audit
-        unsupported = audit.count("contradicted") + audit.count("insufficient") + (
-            audit.unknown_facts - audit.unknown_facts_respected)
+        # a statement no check could decide is NOT supported: it counts against the task
+        unsupported = (audit.count("contradicted") + audit.count("insufficient") + audit.count("unverifiable")
+                       + (audit.unknown_facts - audit.unknown_facts_respected))
         out.append(TaskOutcome(
             task.task_id, task.answerable, answered=not audit.abstained and not audit.empty,
             requested_subjects=audit.required_facts, covered_subjects=audit.required_facts_expressed,
@@ -397,7 +412,7 @@ def replays(ctx: AppContext, runs: list[TaskRun], policy: AccessPolicy) -> dict[
             expressed["reviewer_built_bundle"] += audit_answer(task.task_id, minimal_answer, minimal, task.facts,
                                                                True).required_facts_expressed
     completeness = {name: (expressed[name] / total if total else None) for name in fact_tracking.REPLAYS}
-    report = fact_tracking.replay_report(completeness, {name: total for name in fact_tracking.REPLAYS})
+    report = fact_tracking.replay_report(completeness, dict.fromkeys(fact_tracking.REPLAYS, total))
     report["tasks_whose_delivered_answer_differs_from_raw"] = raw_changed
     report["reviewer"] = "synthetic rubric stand-in (best-graded judged cases, at most the generator's max_cases)"
     return report
@@ -434,7 +449,7 @@ def context_policies(ctx: AppContext, runs: list[TaskRun], policy: AccessPolicy,
         if run.traced is None or run.traced.response is None or not run.task.facts or not run.delivered_cases:
             continue
         n_tasks += 1
-        request = RagRequest(question=QUESTION, search=run.traced.response and None, case_ids=run.delivered_cases,
+        request = RagRequest(question=QUESTION, case_ids=run.delivered_cases,
                              query_case_id=run.task.query.case_id if run.task.query.query_mode == "case" else None)
         with ctx.session_factory() as session:
             pool = ctx.rag._bundle(session, request, policy, roomy, run.delivered_cases, request.query_case_id, None)
@@ -630,6 +645,7 @@ def retrieval_matrix(ctx: AppContext, tasks: list[PatientTask], registry: Regist
     per_query_scores: dict[str, dict[str, float | None]] = {}
     rankings: dict[str, dict[str, list[str]]] = {}
     branch_reports: dict[str, Any] = {}
+    shared = {"passages_found_by_all_branches": 0, "of_which_share_one_document_id": 0}
     for name, (recipe, reason) in recipe_variants(ctx).items():
         if recipe is None:
             cells[name] = {"status": "not_executed", "reason": reason}
@@ -642,12 +658,17 @@ def retrieval_matrix(ctx: AppContext, tasks: list[PatientTask], registry: Regist
             try:
                 response = observed.search(search_request(ctx, task.query, recipe.recipe_id, k), policy, recipe)
             except Exception:
+                # a failed query stays in every denominator with an empty ranking (score 0)
                 errors += 1
+                per_query[task.query.query_id] = ([], task.qrels)
                 continue
             ranked = [r.case_id for r in response.results]
             per_query[task.query.query_id] = (ranked, task.qrels)
             latencies.append(float(sum(response.latency_ms.values())))
             unit_rows.append(retrieval_diagnosis.unit_audit(ranked, patient_of, k))
+            if name == "hybrid_rrf":
+                for key, n in observed.last.shared_passages().items():
+                    shared[key] += n
             if name == "hybrid_rrf" and task.qrels:
                 b = observed.last
                 branch_reports[task.query.query_id] = retrieval_diagnosis.branch_contributions(
@@ -694,7 +715,12 @@ def retrieval_matrix(ctx: AppContext, tasks: list[PatientTask], registry: Regist
            for branch in ("bm25", "dense") for key in ("unique_positives", "buried_by_fusion", "rescued_by_fusion")},
     }
     return {"k": k, "cells": cells, "per_query_scores": per_query_scores, "rankings": rankings,
-            "fusion_branch_contributions": fusion}
+            "fusion_branch_contributions": fusion,
+            "document_fusion_identity": {
+                **shared, "recipe": "hybrid_rrf", "n_queries": len(tasks),
+                "note": "a passage both branches found can be merged by document-level fusion only when the "
+                        "branches return it under one document id; otherwise it enters the fused list once per "
+                        "branch, with a single-branch score each"}}
 
 
 def modality_masking(ctx: AppContext, tasks: list[PatientTask], registry: Registry, policy: AccessPolicy,
@@ -707,7 +733,7 @@ def modality_masking(ctx: AppContext, tasks: list[PatientTask], registry: Regist
         return {"status": "not_executed", "reason": "no multimodal recipe is configured"}
     observed = ObservedRetrievalService.wrap(ctx.retrieval)
     modalities = tuple(m for m in base.multimodal.modalities)
-    configs = {"all_modalities": base}
+    configs: dict[str, RetrievalRecipe] = {"all_modalities": base}
     for m in modalities:
         if m == "text":
             continue
@@ -718,6 +744,13 @@ def modality_masking(ctx: AppContext, tasks: list[PatientTask], registry: Regist
                 "modalities": kept, "weights": {x: w for x, w in base.multimodal.weights.items() if x in kept}})})
     per_query: dict[str, dict[str, Any]] = {}
     shifts: dict[str, list[float]] = defaultdict(list)
+    # availability of each modality over the eligible candidate pool (for the missingness check)
+    pool = [c for c, f in registry.cases.items() if registry.split.get(c) == registry.corpus_split
+            and policy.allows(f.access_scope)]
+    has = {"laboratory": {c: bool(registry.eligible_labs(c)) for c in pool},
+           "image": {c: bool(registry.studies.get(c)) for c in pool}}
+    confound: dict[str, list[float]] = defaultdict(list)
+    errors = 0
     for task in tasks:
         q = task.query
         if q.query_mode != "case" or q.case_id not in registry.cases or not task.qrels:
@@ -728,19 +761,33 @@ def modality_masking(ctx: AppContext, tasks: list[PatientTask], registry: Regist
         scores: dict[str, float | None] = {}
         ranked: dict[str, list[str]] = {}
         for name, recipe in configs.items():
-            response = observed.search(search_request(ctx, q, recipe.recipe_id, k), policy, recipe)
-            ranked[name] = [r.case_id for r in response.results]
-            from app.evaluation.retrieval_metrics import evaluate_query
-
+            try:
+                response = observed.search(search_request(ctx, q, recipe.recipe_id, k), policy, recipe)
+                ranked[name] = [r.case_id for r in response.results]
+            except Exception:  # a failed query scores as an empty ranking; it is not dropped
+                errors += 1
+                ranked[name] = []
             scores[name] = evaluate_query(ranked[name], task.qrels, (k,), 2, "non_relevant")[f"ndcg@{k}"]
         for name in configs:
             if name != "all_modalities":
                 overlap = retrieval_diagnosis.rank_shift(ranked["all_modalities"], ranked[name], k)["overlap@k"]
                 if overlap is not None:
                     shifts[name].append(overlap)
+        for modality, availability in has.items():
+            excess = retrieval_diagnosis.missingness_confound(ranked["all_modalities"], availability,
+                                                              available[modality], k)["excess_over_base_rate"]
+            if excess is not None:
+                confound[modality].append(excess)
         per_query[q.query_id] = {"available": available, "scores": scores}
     report = retrieval_diagnosis.modality_analysis(per_query, ("text", "laboratory", "image"), f"ndcg@{k}")
+    report["errors"] = errors
     report["mean_top_k_overlap_with_all_modalities"] = {n: sum(v) / len(v) for n, v in sorted(shifts.items())}
+    report["missingness_confound"] = {
+        modality: {"mean_excess_same_availability_share_over_base_rate": sum(v) / len(v), "n_queries": len(v)}
+        for modality, v in sorted(confound.items())}
+    report["missingness_note"] = ("share of the top results whose availability of the modality equals the query "
+                                  "case's, minus the same share in the eligible pool; a large positive value means "
+                                  "missingness itself drives similarity")
     report["image_note"] = ("the fabricated cohort's image features are a toy intensity histogram: this exercises "
                             "the masking machinery and says nothing about image retrieval")
     return report
@@ -749,7 +796,35 @@ def modality_masking(ctx: AppContext, tasks: list[PatientTask], registry: Regist
 # --------------------------------------------------------------------------- #
 # Data-quality and leakage gate on the fabricated cohort
 # --------------------------------------------------------------------------- #
-def data_quality_gate(ctx: AppContext, registry: Registry, runs: list[TaskRun]) -> dict[str, Any]:
+def source_reports(root: Path) -> dict[str, str]:
+    """Report id -> impression text exactly as the SOURCE file holds it (first occurrence)."""
+    out: dict[str, str] = {}
+    with (root / "impressions.csv").open(encoding="utf-8", newline="") as handle:
+        for row in csv.DictReader(handle):
+            out.setdefault(row["impression_id"], row["impressions"])
+    return out
+
+
+def rejected_records(ctx: AppContext, stage: str = "reports") -> list[dict[str, Any]]:
+    """The rows the ingestion REFUSED, from its own rejection log (identifiers and reasons only)."""
+    rows: list[dict[str, Any]] = []
+    for path in sorted((ctx.settings.artifact_dir / "ingestion").glob("*/failed_rows.jsonl")):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            row = json.loads(line)
+            if row.get("stage") == stage:
+                rows.append({"id": row.get("identifiers", {}).get("report_ref"), "reason": row["reason"],
+                             "keeps_id": "first occurrence kept" in row["reason"]})
+    return rows
+
+
+def data_quality_gate(ctx: AppContext, registry: Registry, runs: list[TaskRun], root: Path | None = None,
+                      ) -> dict[str, Any]:
+    """The independent gate on the fabricated cohort.
+
+    Source view = the generated source files and the ingestion's rejection log; canonical view
+    = the registry tables; chunk view = the chunk rows; index view = what each search index
+    actually returns.  One reconciliation per report index, so a chunk held by one index can
+    never hide its absence from another."""
     from app.db.models import LabNormalizationStat, RetrievalDocument
 
     with ctx.session_factory() as session:
@@ -758,25 +833,71 @@ def data_quality_gate(ctx: AppContext, registry: Registry, runs: list[TaskRun]) 
         events = list(session.scalars(select(ClinicalEvent)))
         stats = list(session.scalars(select(LabNormalizationStat)))
     concepts = LabConceptRegistry()
-    report_ids = {r.report_id for r in reports}
-    report_docs = [d for d in documents if d.source_type == "report" or d.source_id in report_ids]
-    indexed: list[dict[str, Any]] = []
-    per_index: dict[str, int] = {}
+    canonical = [{"id": r.report_id, "source_id": r.report_id, "version": 1, "deleted": False} for r in reports]
+    rejected = rejected_records(ctx)
+    if root is not None:
+        raw = source_reports(root)
+        refused = {r["id"] for r in rejected if not r["keeps_id"]}
+        source = [{"id": report_id} for report_id in raw if report_id not in refused]
+        source_view = "source files (impressions.csv) minus the ingestion's rejection log"
+    else:
+        raw, source = {}, [{"id": r.report_id} for r in reports]
+        source_view = "NOT INDEPENDENT: no source directory was given, the registry table was used"
+    per_index: dict[str, Any] = {}
+    consistent = True
+    content_mismatch = 0
     for name in sorted(ctx.backend.list_indexes()):
         if not name.startswith(ctx.config.index.report_index_prefix):
             continue
-        per_index[name] = 0
-        for d in report_docs:  # a chunk row belongs to the index that actually holds it
-            if ctx.backend.get_document(name, d.document_id) is not None:
-                indexed.append({"id": f"{name}:{d.document_id}", "parent_id": d.source_id, "version": None})
-                per_index[name] += 1
-    reconciliation = data_quality.reconcile(
-        source=[{"id": r.report_id} for r in reports],
-        canonical=[{"id": r.report_id, "source_id": r.report_id, "version": 1, "deleted": False} for r in reports],
-        chunks=[{"id": d.document_id, "parent_id": d.source_id, "version": None} for d in report_docs],
-        indexed=indexed)
-    held = {row["id"].split(":", 1)[1] for row in indexed}
-    reconciliation.chunks_not_indexed = sorted(d.document_id for d in report_docs if d.document_id not in held)
+        chunk_rows = [d for d in documents if d.index_version == name]
+        hits, total = ctx.backend.filter_search(name, None, max(ctx.backend.count(name), 1))
+        chunk_hash = {d.document_id: d.content_hash for d in chunk_rows}
+        content_mismatch += sum(1 for h in hits if h.id in chunk_hash
+                                and h.source.get("content_hash") != chunk_hash[h.id])
+        rec = data_quality.reconcile(
+            source=source, canonical=canonical,
+            chunks=[{"id": d.document_id, "parent_id": d.source_id, "version": None} for d in chunk_rows],
+            indexed=[{"id": h.id, "parent_id": h.source.get("source_id"), "version": None} for h in hits],
+            rejected=rejected)
+        # an indexed document without a chunk row is an orphan too (its parent may exist)
+        unknown = sorted(h.id for h in hits if h.id not in chunk_hash)
+        rec.orphan_chunks = sorted({*rec.orphan_chunks, *unknown})
+        per_index[name] = {**rec.as_dict(), "index_reports_documents": total}
+        consistent = consistent and rec.consistent and not unknown and total == len(hits)
+    by_id = {r.report_id: r for r in reports}
+    extraction = data_quality.text_extraction_audit(
+        (report_id, text, by_id[report_id].impression_text) for report_id, text in raw.items() if report_id in by_id)
+
+    def accepted_ok(row: Mapping[str, Any]) -> str | None:
+        report = by_id.get(str(row["id"]))
+        if report is None:
+            return "accepted source record has no canonical report"
+        if " ".join(raw[str(row["id"])].split()) != " ".join(report.impression_text.split()):
+            return "canonical text differs from the source text"
+        return None if report.case_id in registry.cases else "report is attached to an unknown case"
+
+    def rejected_ok(row: Mapping[str, Any]) -> str | None:
+        if row.get("keeps_id"):
+            return None if str(row["id"]) in by_id else "the kept first occurrence is missing"
+        return "rejected record is present in the registry" if str(row.get("id")) in by_id else None
+
+    sampling = data_quality.sample_records(source if root is not None else [], rejected, accepted_ok, rejected_ok,
+                                           n=25, seed=17)
+    truncation: dict[str, Any] = {}
+    texts_by_report = [{"id": r.report_id, "text": r.impression_text} for r in reports]
+    for key in ctx.embeddings.keys():  # noqa: SIM118 - a registry method, not a dict
+        name = report_index_name(ctx.config.index.report_index_prefix, key, "whole_impression")
+        if name not in per_index:
+            continue
+        provider = ctx.embeddings.provider(key)
+        tokenizer = provider.tokenizer()
+        limit = provider.max_document_content_tokens - len(tokenizer.token_spans(provider.config.document_prefix))
+        def count_tokens(text: str, t: Any = tokenizer) -> int:
+            return len(t.token_spans(text))
+
+        truncation[name] = {**retrieval_diagnosis.truncation_exposure(texts_by_report, limit, count_tokens),
+            "token_counting": f"the tokenizer of embedding '{key}' ({type(tokenizer).__name__})",
+            "relevant_evidence_note": "relevant-evidence offsets need annotated passages: not executed"}
     measurements = []
     for e in events:
         concept = concepts.by_code(e.concept_code)
@@ -796,8 +917,14 @@ def data_quality_gate(ctx: AppContext, registry: Registry, runs: list[TaskRun]) 
         for kind, n in (r.boundary or {}).get("by_kind", {}).items():
             boundary_by_kind[kind] += n
     later = sum(1 for e in events if (c := _case_of(registry, e)) and e.event_time > registry.cases[c].cutoff)
+    n_bundles = sum(1 for r in runs if r.boundary)
     return {
-        "reconciliation": {**reconciliation.as_dict(), "indexed_chunks_per_report_index": per_index},
+        "reconciliation": {"source_view": source_view, "consistent": consistent, "per_report_index": per_index,
+                           "indexed_documents_whose_content_differs_from_the_chunk_row": content_mismatch,
+                           "rejected_by_reason": dict(sorted(defaultdict(int, _reasons(rejected)).items()))},
+        "text_extraction": extraction,
+        "accepted_and_rejected_sample": sampling,
+        "truncation": truncation,
         "units": data_quality.unit_audit(measurements, concepts),
         "missingness_by_modality": data_quality.missingness_by_modality(cases, ("text", "laboratory", "image")),
         "split_grouping": data_quality.split_leakage(splits),
@@ -805,11 +932,60 @@ def data_quality_gate(ctx: AppContext, registry: Registry, runs: list[TaskRun]) 
         "fit_scope": data_quality.fit_scope_check(
             [{"name": f"lab_normalization:{s.concept_key}", "fitted_split": s.fitted_split} for s in stats],
             permitted=(registry.corpus_split,)),
-        "bundle_boundary": {"n_bundles": sum(1 for r in runs if r.boundary), "n_items": boundary_items,
+        "bundle_boundary": {"n_runs": len(runs), "n_bundles": n_bundles,
+                            "runs_without_a_checked_bundle": len(runs) - n_bundles, "n_items": boundary_items,
                             "violations_by_kind": dict(sorted(boundary_by_kind.items())),
-                            "clean": not boundary_by_kind},
+                            "clean": not boundary_by_kind and n_bundles > 0,
+                            "candidates_later_than_query_date": {
+                                "n": sum(r.boundary["candidates_later_than_query_date"] for r in runs if r.boundary),
+                                "n_items": boundary_items,
+                                "note": "SEPARATE switch, not a violation of the report-available task: delivered "
+                                        "items of candidate cases whose procedure is later than the query case's"}},
         "post_cutoff_records_in_registry": later,
     }
+
+
+def _reasons(rejected: list[dict[str, Any]]) -> dict[str, int]:
+    out: dict[str, int] = defaultdict(int)
+    for row in rejected:
+        out[str(row["reason"])] += 1
+    return out
+
+
+def deletion_propagation(workdir: Path, n_patients: int = 30, seed: int = 11) -> dict[str, Any]:
+    """Counterfactual: withdraw ONE source report, re-run ingestion and indexing, and check that
+    it is gone from the registry and from every search index (and that nothing else changed).
+
+    Runs on its own small fabricated cohort because it rewrites the source file."""
+    ctx, root = fabricated_context(workdir, n_patients, seed)
+    with ctx.session_factory() as session:
+        before = {r.report_id for r in session.scalars(select(RadiologyReport))}
+    victim = sorted(before)[len(before) // 2]
+    source = root / "impressions.csv"
+    with source.open(encoding="utf-8", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    with source.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(r for r in rows if r["impression_id"] != victim)
+    run_ingestion(ctx)
+    build_indexes(ctx)
+    with ctx.session_factory() as session:
+        after = {r.report_id for r in session.scalars(select(RadiologyReport))}
+    visible: dict[str, int] = {}
+    survivors: dict[str, int] = {}
+    for name in sorted(ctx.backend.list_indexes()):
+        if not name.startswith(ctx.config.index.report_index_prefix):
+            continue
+        hits, _total = ctx.backend.filter_search(name, None, max(ctx.backend.count(name), 1))
+        visible[name] = sum(1 for h in hits if h.source.get("source_id") == victim)
+        survivors[name] = len({h.source.get("source_id") for h in hits})
+    return {"withdrawn_report": "one report of a fabricated cohort", "n_reports_before": len(before),
+            "n_reports_after": len(after), "still_in_registry": victim in after,
+            "other_reports_lost": len(before - after - {victim}),
+            "indexed_documents_of_the_withdrawn_report": visible, "distinct_reports_per_index": survivors,
+            "propagated": victim not in after and not any(visible.values()) and len(before - after) == 1
+            and all(n == len(after) for n in survivors.values())}
 
 
 def _case_of(registry: Registry, event: ClinicalEvent) -> str | None:

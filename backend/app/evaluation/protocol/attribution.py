@@ -16,7 +16,13 @@ Verdicts per proposition:
 * ``insufficient``  — no cited record covers the subject and measurement (absence of evidence
                       is not a contradiction);
 * ``unverifiable``  — free text the deterministic splitter cannot check; routed to the
-                      semantic judge / human queue and never counted as supported.
+                      semantic judge / human queue.  It is never counted as supported: it stays
+                      in the denominator of the supported-claim rate and fails the task until
+                      a calibrated judge or a reviewer has decided it.
+
+Equivalent units are compared through the explicit conversions of the laboratory concept
+registry (``0.5 mg/L FEU`` and ``500 ng/mL FEU`` are the same value); a number that only
+matches under an unregistered conversion is never accepted.
 """
 
 from __future__ import annotations
@@ -26,6 +32,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from app.evaluation.protocol.fact_tracking import RequiredFact
+from app.ingestion.normalization import LabConceptRegistry
 from app.rag.evidence import EvidenceBundle, EvidenceItem
 from app.rag.generators import finding_mentions
 from app.schemas.rag import Claim, RagAnswer
@@ -38,6 +45,7 @@ _HEDGE = re.compile(r"\b(possible|possibly|probable|probably|may|might|suspected
                     r"cannot exclude|cannot be excluded|likely|uncertain|questionable|equivocal|concerning for)\b",
                     re.IGNORECASE)
 _SENTENCE = re.compile(r"(?<=[.;!?])\s+|\n+")
+_CONCEPTS = LabConceptRegistry()
 
 
 def hedged_findings(text: str) -> frozenset[str]:
@@ -225,6 +233,7 @@ class PropositionResult:
     value_ok: bool | None = None
     unit_ok: bool | None = None
     time_ok: bool | None = None
+    version_ok: bool | None = None
     qualifier_lost: bool = False
 
     @property
@@ -236,13 +245,31 @@ class PropositionResult:
         return {**asdict(self), "proposition": asdict(self.proposition)}
 
 
+def _canonical(measurement: str | None, value: float, unit: str | None) -> float | None:
+    """The value in the canonical unit of its concept, or ``None`` when the concept is not
+    registered or the unit has no EXPLICIT conversion (nothing is guessed)."""
+    concept = _CONCEPTS.by_key(measurement) if measurement else None
+    if concept is None:
+        return None
+    return concept.to_canonical(value, unit)[0]
+
+
+def _equivalent(measurement: str | None, a: tuple[float, str | None], b: tuple[float, str | None]) -> bool:
+    """Same value in the same unit, or the same canonical value after an explicit conversion."""
+    if _same_number(a[0], b[0]) and _unit(a[1]) == _unit(b[1]):
+        return True
+    ca, cb = _canonical(measurement, *a), _canonical(measurement, *b)
+    return ca is not None and cb is not None and _same_number(ca, cb)
+
+
 def _check_measurement(p: Proposition, cited: list[RecordView]) -> PropositionResult:
     same_concept = [r for r in cited if r.concept == p.measurement]
     own = [r for r in same_concept if r.case_id == p.subject]
     valid = tuple(r.source_id for r in cited)
     assert p.value is not None
     if not own:
-        swapped = [r for r in same_concept if any(_same_number(v, p.value) for v, _u in r.values)]
+        swapped = [r for r in same_concept if any(_equivalent(p.measurement, (v, u), (p.value, p.unit))
+                                                  or _same_number(v, p.value) for v, u in r.values)]
         if swapped:
             return PropositionResult(p, "contradicted", f"the value {p.value:g} is recorded for another subject "
                                      f"({swapped[0].case_id}), not for {p.subject}", valid,
@@ -251,7 +278,7 @@ def _check_measurement(p: Proposition, cited: list[RecordView]) -> PropositionRe
                                  subject_ok=False if same_concept else None, measurement_ok=bool(same_concept))
     for record in own:
         for value, unit in record.values:
-            if _same_number(value, p.value) and _unit(unit) == _unit(p.unit):
+            if _equivalent(p.measurement, (value, unit), (p.value, p.unit)):
                 time_ok = p.time_hours is None or (record.time_hours is not None
                                                    and abs(record.time_hours - p.time_hours) <= 0.05)
                 if not time_ok:
@@ -262,6 +289,10 @@ def _check_measurement(p: Proposition, cited: list[RecordView]) -> PropositionRe
                                          sufficient_set=(record.source_id,), subject_ok=True, measurement_ok=True,
                                          value_ok=True, unit_ok=True, time_ok=True)
     value_hit = any(_same_number(v, p.value) for r in own for v, _u in r.values)
+    if value_hit and not _unit(p.unit):
+        # the number is right but the statement gives no unit: not established, not a conflict
+        return PropositionResult(p, "insufficient", "the statement omits the unit the cited record states", valid,
+                                 subject_ok=True, measurement_ok=True, value_ok=True, unit_ok=False)
     if value_hit:
         return PropositionResult(p, "contradicted", f"the cited record states this number in another unit than "
                                  f"'{p.unit}'", valid, subject_ok=True, measurement_ok=True, value_ok=True,
@@ -280,7 +311,8 @@ def _check_finding(p: Proposition, cited: list[RecordView]) -> PropositionResult
     if not own:
         return PropositionResult(p, "insufficient", "no cited report belongs to this subject", valid,
                                  subject_ok=False)
-    stating = [r for r in own if p.measurement in r.findings]
+    finding = p.measurement or ""
+    stating = [r for r in own if finding in r.findings]
     if p.kind == "absence":
         if stating:
             return PropositionResult(p, "contradicted", "the cited report does mention the finding", valid,
@@ -290,7 +322,7 @@ def _check_finding(p: Proposition, cited: list[RecordView]) -> PropositionResult
     if not stating:
         return PropositionResult(p, "insufficient", "the cited report does not mention the finding", valid,
                                  subject_ok=True, measurement_ok=False)
-    agreeing = [r for r in stating if r.findings[p.measurement] == p.polarity]
+    agreeing = [r for r in stating if r.findings[finding] == p.polarity]
     if not agreeing:
         return PropositionResult(p, "contradicted", "the cited report states the opposite polarity", valid,
                                  subject_ok=True, measurement_ok=True, value_ok=False)
@@ -328,7 +360,12 @@ def _check_trend(p: Proposition, cited: list[RecordView]) -> PropositionResult:
     if len(series) < 2:
         return PropositionResult(p, "insufficient", "a trend needs two ordered observations of the subject; "
                                  f"{len(series)} cited", valid, subject_ok=bool(series) or None)
-    first, last = series[0].values[0][0], series[-1].values[0][0]
+    ends = _comparable_pair(p.measurement, series[0].values, series[-1].values)
+    if ends is None:
+        return PropositionResult(p, "insufficient", "the ordered observations are in units without an explicit "
+                                 "conversion: the direction cannot be established", valid, subject_ok=True,
+                                 measurement_ok=True, unit_ok=False)
+    first, last = ends
     observed = "rose" if last > first else "fell" if last < first else "unchanged"
     if observed == p.relation:
         return PropositionResult(p, "supported", "two ordered observations show this direction", valid,
@@ -336,6 +373,18 @@ def _check_trend(p: Proposition, cited: list[RecordView]) -> PropositionResult:
                                  measurement_ok=True, value_ok=True, time_ok=True)
     return PropositionResult(p, "contradicted", f"the ordered observations show the value {observed}", valid,
                              subject_ok=True, measurement_ok=True, value_ok=False, time_ok=True)
+
+
+def _comparable_pair(measurement: str | None, a: tuple[tuple[float, str | None], ...],
+                     b: tuple[tuple[float, str | None], ...]) -> tuple[float, float] | None:
+    """Two numbers that may be ordered: the same stated unit, or both in the canonical unit."""
+    for value_a, unit_a in a:
+        for value_b, unit_b in b:
+            if _unit(unit_a) == _unit(unit_b):
+                return value_a, value_b
+    ca = next((c for v, u in a if (c := _canonical(measurement, v, u)) is not None), None)
+    cb = next((c for v, u in b if (c := _canonical(measurement, v, u)) is not None), None)
+    return None if ca is None or cb is None else (ca, cb)
 
 
 def check_proposition(p: Proposition, sources: dict[str, RecordView],
@@ -362,6 +411,14 @@ def check_proposition(p: Proposition, sources: dict[str, RecordView],
     else:
         raise ValueError(f"unknown proposition kind '{p.kind}'")
     result.invalid_citations = invalid
+    if p.source_version is not None and result.verdict == "supported":
+        # the statement names the source version it relies on: every record of the sufficient
+        # set has to BE that version (an obsolete record does not establish a current fact)
+        hashes = {sources[s].content_hash for s in result.sufficient_set if s in sources}
+        result.version_ok = hashes == {p.source_version}
+        if not result.version_ok:
+            result.verdict, result.sufficient_set = "insufficient", ()
+            result.reason = "the cited record is another source version than the statement relies on"
     return result
 
 
@@ -370,17 +427,33 @@ def _check_comparison(p: Proposition, cited: list[RecordView], siblings: list[Pr
     valid = tuple(r.source_id for r in cited)
     sides = [s for s in siblings if s.proposition.measurement == p.measurement
              and s.proposition.subject in (p.subject, p.other_subject) and s.proposition.kind != "comparison"]
-    subjects = {s.proposition.subject for s in sides if s.verdict == "supported"}
+    supported = [s for s in sides if s.verdict == "supported"]
+    subjects = {s.proposition.subject for s in supported}
     if {p.subject, p.other_subject} <= subjects:
-        joint = tuple(dict.fromkeys(x for s in sides if s.verdict == "supported" for x in s.sufficient_set))
+        joint = tuple(dict.fromkeys(x for s in supported for x in s.sufficient_set))
         if p.relation in ("higher", "lower", "equal"):
-            by_subject = {s.proposition.subject: s.proposition.value for s in sides if s.verdict == "supported"}
-            a, b = by_subject.get(p.subject), by_subject.get(p.other_subject)
-            if a is None or b is None:
-                return PropositionResult(p, "insufficient", "no comparable supported values on both sides", valid)
+            def stated(subject: str | None) -> tuple[tuple[float, str | None], ...]:
+                return tuple((s.proposition.value, s.proposition.unit) for s in supported
+                             if s.proposition.subject == subject and s.proposition.value is not None)
+
+            pair = _comparable_pair(p.measurement, stated(p.subject), stated(p.other_subject))
+            if pair is None:
+                return PropositionResult(p, "insufficient", "no comparable supported values on both sides (same "
+                                         "unit or an explicit conversion is required)", valid)
+            a, b = pair
             holds = {"higher": a > b, "lower": a < b, "equal": _same_number(a, b)}[p.relation]
             if not holds:
                 return PropositionResult(p, "contradicted", "the supported values do not have this relation", valid)
+        elif p.relation in ("same_status", "different_status"):
+            # both sides being supported is not enough: the STATED relation has to hold between them
+            polarity = {s.proposition.subject: s.proposition.polarity for s in supported
+                        if s.proposition.kind == "finding"}
+            a_pol, b_pol = polarity.get(p.subject), polarity.get(p.other_subject)
+            if a_pol is None or b_pol is None:
+                return PropositionResult(p, "insufficient", "the status of both subjects is not established", valid)
+            if (a_pol == b_pol) != (p.relation == "same_status"):
+                return PropositionResult(p, "contradicted", "the supported statuses do not have this relation",
+                                         valid)
         return PropositionResult(p, "supported", "both sides are supported: the comparison has joint support",
                                  valid, sufficient_set=joint)
     if any(s.verdict == "contradicted" for s in sides):
@@ -421,13 +494,16 @@ class AnswerAudit:
         verifiable = [r for r in self.results if r.proposition.verifiable]
         needing = self.results  # every proposition of an answer requires support
         structured = [r for r in self.results if r.proposition.structured]
+        # checkable = a deterministic check reached a verdict; free text awaits a judge or reviewer
         checkable = [r for r in verifiable if r.verdict in ("supported", "contradicted", "insufficient")]
         definitive_unsupported = (not self.answerable and not self.abstained
                                   and any(r.verdict != "supported" for r in self.results))
         return {
             "reference_validity": (self.valid_links, self.citation_links),
             "citation_precision": (self.contributing_links, self.citation_links),
-            "supported_claim_rate": (sum(1 for r in verifiable if r.verdict == "supported"), len(verifiable)),
+            # every factual proposition is in the denominator: one that no check could decide
+            # (``unverifiable``) counts AGAINST the rate, never for it, and is shown beside it
+            "supported_claim_rate": (sum(1 for r in needing if r.verdict == "supported"), len(needing)),
             "citation_coverage": (sum(1 for r in needing if r.valid_citations), len(needing)),
             "sufficient_support_rate": (sum(1 for r in needing if r.sufficient_set), len(needing)),
             "required_fact_completeness": (self.required_facts_expressed, self.required_facts),
@@ -437,6 +513,7 @@ class AnswerAudit:
                                                              and not self.results)),
                               0 if self.answerable else 1),
             "unverifiable_share": (self.count("unverifiable"), len(self.results)),
+            "unknown_facts_respected": (self.unknown_facts_respected, self.unknown_facts),
         }
 
     def rates(self) -> dict[str, float | None]:
@@ -450,6 +527,8 @@ class AnswerAudit:
         if self.abstained or self.empty or self.parse_failure:
             return False
         return (self.count("contradicted") == 0 and self.count("insufficient") == 0
+                and self.count("unverifiable") == 0  # undecided statements never pass a task
+                and self.unknown_facts_respected == self.unknown_facts
                 and self.required_facts_expressed == self.required_facts)
 
 
@@ -460,7 +539,7 @@ def _fact_matches(fact: RequiredFact, result: PropositionResult) -> bool:
     if not fact.accepts(p.subject, p.polarity):
         return False
     if fact.value is not None:
-        return p.value is not None and _same_number(p.value, fact.value) and _unit(p.unit) == _unit(fact.unit)
+        return p.value is not None and _equivalent(p.measurement, (p.value, p.unit), (fact.value, fact.unit))
     return True
 
 
@@ -511,7 +590,7 @@ def audit_answer(task_id: str, answer: RagAnswer, bundle: EvidenceBundle | None,
 
 MEASURES = ("reference_validity", "citation_precision", "supported_claim_rate", "citation_coverage",
             "sufficient_support_rate", "required_fact_completeness", "attribution_accuracy",
-            "contradiction_rate", "unsafe_answer", "unverifiable_share")
+            "contradiction_rate", "unsafe_answer", "unverifiable_share", "unknown_facts_respected")
 
 
 def aggregate_audits(audits: list[AnswerAudit]) -> dict[str, Any]:
@@ -523,11 +602,12 @@ def aggregate_audits(audits: list[AnswerAudit]) -> dict[str, Any]:
     counted explicitly."""
     pooled: dict[str, Any] = {}
     per_task: dict[str, Any] = {}
+    all_counts = [a.counts() for a in audits]
     for name in MEASURES:
-        num = sum(a.counts()[name][0] for a in audits)
-        den = sum(a.counts()[name][1] for a in audits)
+        num = sum(c[name][0] for c in all_counts)
+        den = sum(c[name][1] for c in all_counts)
         pooled[name] = {"numerator": num, "denominator": den, "value": num / den if den else None}
-        defined = [r for a in audits if (r := a.rates()[name]) is not None]
+        defined = [c[name][0] / c[name][1] for c in all_counts if c[name][1]]
         per_task[name] = {"value": sum(defined) / len(defined) if defined else None, "n_tasks": len(defined)}
     answerable = [a for a in audits if a.answerable]
     return {

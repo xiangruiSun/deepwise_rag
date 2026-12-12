@@ -34,9 +34,10 @@ def _item(row: dict[str, Any], subjects: dict[str, str]) -> EvidenceItem:
                 "hours_from_procedure": hours}
     else:
         text = row["text"]
+    # ``version`` lets a fixture name the source version explicitly (obsolete vs current record)
     return EvidenceItem(source_id=row["source_id"], record_type=row["record_type"], record_id=row["record_id"],
                         case_id=case_id, role=row.get("role", "retrieved"), text=text, data=data,
-                        content_hash=sha256_text(text), tokens=estimate_tokens(text))
+                        content_hash=row.get("version") or sha256_text(text), tokens=estimate_tokens(text))
 
 
 def _proposition(row: dict[str, Any], text: str, subjects: dict[str, str]) -> Proposition:
@@ -54,7 +55,7 @@ def build_challenge_case(spec: dict[str, Any], case: dict[str, Any]) -> tuple[Ra
                                                                            list[RequiredFact], dict[int, Any]]:
     subjects: dict[str, str] = spec.get("subjects", {})
     items = [_item(row, subjects) for row in spec["evidence"]]
-    query_case = subjects.get(case.get("query_case", ""), None)
+    query_case = subjects.get(case.get("query_case", ""))
     cases = list(dict.fromkeys(i.case_id for i in items))
     bundle = EvidenceBundle(question="challenge", query={}, query_case_id=query_case,
                             retrieved_case_ids=[c for c in cases if c != query_case], items=items)
@@ -62,8 +63,9 @@ def build_challenge_case(spec: dict[str, Any], case: dict[str, Any]) -> tuple[Ra
     answer = RagAnswer(status="answered" if claims or case.get("answerable", True) else "insufficient_evidence",
                        summary=claims)
     facts = [RequiredFact(f"{case['id']}:{i}", case["id"], subjects.get(f["subject"], f["subject"]),
-                          f["measurement"], tuple(tuple(alt) for alt in f["evidence"]),
-                          polarity=f.get("polarity"))
+                          f["measurement"], tuple(tuple(alt) for alt in f.get("evidence", [])),
+                          value=f.get("value"), unit=f.get("unit"), polarity=f.get("polarity"),
+                          must_remain_unknown=bool(f.get("must_remain_unknown", False)))
              for i, f in enumerate(case.get("required_facts", []))]
     propositions = {index: [_proposition(p, claims[index].text, subjects) for p in group]
                     for index, group in enumerate(case.get("propositions", []))}
@@ -91,13 +93,18 @@ def run_attribution_challenge(path: Path | None = None) -> dict[str, Any]:
             mismatches["qualifier_lost"] = {"expected": case["expected_qualifier_lost"], "observed": qualifier_lost}
         if "expected_task_passed" in case and case["expected_task_passed"] != audit.task_passed:
             mismatches["task_passed"] = {"expected": case["expected_task_passed"], "observed": audit.task_passed}
+        # the point of the swap cases: the HISTORICAL number-set check does not see the fault
+        numeric = historical.get("numeric_accuracy")
+        if "historical_numeric_accuracy" in case and case["historical_numeric_accuracy"] != numeric:
+            mismatches["historical_numeric_accuracy"] = {"expected": case["historical_numeric_accuracy"],
+                                                         "observed": numeric}
         rows.append({
             "id": case["id"], "challenge": case["challenge"], "description": case["description"],
             "counts": {k: list(v) for k, v in counts.items()}, "task_passed": audit.task_passed,
             "qualifier_lost": qualifier_lost,
             "verdicts": [{"kind": r.proposition.kind, "subject": r.proposition.subject, "verdict": r.verdict,
                           "reason": r.reason} for r in audit.results],
-            "historical_numeric_accuracy": historical.get("numeric_accuracy"),
+            "historical_numeric_accuracy": numeric,
             "expected_historical_numeric_accuracy": case.get("historical_numeric_accuracy"),
             "as_expected": not mismatches, "mismatches": mismatches,
         })
