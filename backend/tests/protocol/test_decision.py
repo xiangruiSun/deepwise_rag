@@ -151,13 +151,13 @@ def _complete() -> dict:
 
 
 def _advance_retrieval(**change: object) -> dc.DecisionEvidence:
-    base: dict = dict(
-        track=Track.ENTERPRISE, evidence_level=SYN, baseline="a", candidate="b",
-        critical_errors=dict.fromkeys(dc.CRITICAL_ERRORS, 0), critical_checks_executed=dc.CRITICAL_ERRORS,
-        primary_labels_reviewed=True, completeness=_complete(), unresolved_grader_disagreements=0,
-        retrieval_delta=_delta(0.05, 0.02, 0.08), min_useful_gain=0.02,
-        protected_slices={"protected_slices_failing": [], "protected_slices_sparse": []},
-        evidence_recall_adequate=True, latency_within_budget=True)
+    base: dict = {
+        "track": Track.ENTERPRISE, "evidence_level": SYN, "baseline": "a", "candidate": "b",
+        "critical_errors": dict.fromkeys(dc.CRITICAL_ERRORS, 0), "critical_checks_executed": dc.CRITICAL_ERRORS,
+        "primary_labels_reviewed": True, "completeness": _complete(), "unresolved_grader_disagreements": 0,
+        "retrieval_delta": _delta(0.05, 0.02, 0.08), "min_useful_gain": 0.02,
+        "protected_slices": {"protected_slices_failing": [], "protected_slices_sparse": []},
+        "evidence_recall_adequate": True, "latency_within_budget": True}
     base.update(change)
     return dc.DecisionEvidence(**base)
 
@@ -253,3 +253,19 @@ def test_sequencing_advice_of_the_design() -> None:
     assert "PREVIOUS generator" in dc.sequencing_advice(True, True, False)[0]
     assert "context construction first" in dc.sequencing_advice(False, False, True)[0]
     assert dc.sequencing_advice(True, False, False) == []
+
+
+def test_a_run_declared_without_answers_needs_no_citation_gate_but_everything_else() -> None:
+    from app.evaluation.protocol.decision import missing_mandatory_evidence
+
+    gates = {"authorization_isolation": True, "split_isolation": True, "temporal_cutoff": True,
+             "reproducible_execution": True}
+    run = {"experiment_id": "R", "gates": gates, "p95_latency_ms": 10.0}
+    assert missing_mandatory_evidence(run) == ["safety gate 'citation_validity' not measured"]   # undeclared: required
+    assert missing_mandatory_evidence({**run, "generates": False}) == []
+    assert missing_mandatory_evidence({**run, "generates": False, "gates": {**gates, "temporal_cutoff": None}}) == [
+        "safety gate 'temporal_cutoff' not measured"]
+    assert missing_mandatory_evidence({**run, "generates": False}, min_faithfulness=0.8) == [
+        "faithfulness not measured (a minimum is declared)"]
+    assert missing_mandatory_evidence({**run, "generates": False, "p95_latency_ms": None}) == [
+        "p95 latency not measured (a latency constraint is declared)"]

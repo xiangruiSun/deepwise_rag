@@ -12,7 +12,8 @@ NEURAL_SUITES := experiments/embedding_comparison.yaml experiments/chunking_comp
 .PHONY: help setup setup-ml up down up-llm pull-llm migrate test test-neural lint seed-synthetic index-baseline \
         run-baseline run-experiments run-neural-experiments select report serve frontend e2e-prepare e2e clean \
         up-platform up-monitoring test-security ingest-demo reindex index-sync index-check batch-demo eval \
-        experiments benchmark loadtest capacity
+        experiments benchmark loadtest capacity \
+        protocol-check protocol-scenarios protocol-report protocol-select test-protocol verify
 CORPUS_DATA ?= data/corpus_synthetic
 CORPUS_RECORDS ?= 20000
 BENCH_URL ?= http://127.0.0.1:8000
@@ -137,6 +138,30 @@ loadtest: ## Locust load test against a RUNNING API (needs the 'load' extra)
 
 capacity: ## Storage / shard / embedding-time estimate for 100M records (inputs are assumptions)
 	$(CLI) corpus capacity --records 100000000
+
+# ---------------------------------------------------------------- evaluation design 02 (app/evaluation/protocol)
+# Offline only: FABRICATED patient fixtures and the SYNTHETIC enterprise corpus.  No INSPECT data,
+# no language model, no running service.  See docs/evaluation_design_02_as_built.md.
+protocol-check: ## Evaluation tooling self-checks: metric dictionary, attribution challenge set, scenario spec
+	$(CLI) protocol check
+
+protocol-scenarios: ## Run the 36 proposed (unreviewed) scenarios; add STRICT=1 to fail on an unmet expectation
+	$(CLI) protocol scenarios $(if $(STRICT),--strict,)
+
+protocol-report: ## Both tracks -> experiments/evaluation_design_02/ (add QUICK=1 for a smoke run)
+	$(CLI) protocol report $(if $(QUICK),--quick,)
+
+protocol-select: ## Evidence-completeness check before model selection (SUITE=smoke; writes nothing)
+	$(CLI) protocol select $(or $(SUITE),smoke)
+
+test-protocol: ## Tests of the evaluation protocol only (planted faults, end-to-end quick package)
+	cd backend && $(PY) -m pytest tests/protocol -q
+
+verify: ## Contracts on every change: ruff, mypy, all hermetic tests, security gates, protocol self-checks
+	cd backend && $(PY) -m ruff check app tests && $(PY) -m mypy app
+	cd backend && $(PY) -m pytest -m "not neural"
+	cd backend && $(PY) -m pytest -m security -q
+	$(CLI) protocol check
 
 clean: ## Remove generated artifacts and synthetic data (never touches data/inspect)
 	rm -rf artifacts data/synthetic/* backend/.pytest_cache backend/.mypy_cache backend/.ruff_cache

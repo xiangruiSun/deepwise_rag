@@ -109,6 +109,29 @@ def check() -> None:
         raise typer.Exit(code=3)
 
 
+@protocol_app.command("select")
+def select(
+    suite_id: Annotated[str, typer.Argument(help="Completed VALIDATION suite id (as for `select`).")],
+    max_latency_ratio: float = 5.0,
+    min_faithfulness: Optional[float] = None,
+    min_paired_share: float = 0.9,
+    output: Annotated[Optional[Path], typer.Option(help="Experiment directory (default: the configured one).")] = None,
+    strict: Annotated[bool, typer.Option(help="Exit 3 when the evidence is incomplete (Hold).")] = False,
+) -> None:
+    """Evidence-completeness check BEFORE the historical selection policy ranks candidates.
+
+    Reads the same suite results as ``select`` and writes nothing: a run without a measured
+    safety gate, latency or enough paired queries is put on Hold instead of being ranked."""
+    from app.core.config import get_settings
+    from app.evaluation.protocol.decision import HOLD, guarded_suite_selection
+
+    result = guarded_suite_selection(output or get_settings().experiment_dir, suite_id, max_latency_ratio,
+                                     min_faithfulness, min_paired_share)
+    _echo(result)
+    if strict and result["status"] == HOLD:
+        raise typer.Exit(code=3)
+
+
 @protocol_app.command("dictionary")
 def dictionary() -> None:
     """Print the metric dictionary (owner, decision, numerator, denominator, window, version)."""

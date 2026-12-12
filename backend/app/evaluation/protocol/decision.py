@@ -16,10 +16,12 @@ reviewed labels is limited to pipeline readiness.
 
 from __future__ import annotations
 
+import json
 import math
 import random
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from app.evaluation.protocol.evidence import EVIDENCE_LEVELS, EvidenceLevel, Track
@@ -74,14 +76,23 @@ def completeness(assigned: list[str], baseline: dict[str, float | None], candida
     }
 
 
+GENERATION_GATES = ("citation_validity",)
+
+
 def missing_mandatory_evidence(run: dict[str, Any], min_faithfulness: float | None = None,
                                latency_constrained: bool = True) -> list[str]:
     """Mandatory fidelity, safety and latency evidence a run does NOT carry.
 
     The historical ``select_configuration`` treats a gate that was never measured like a
     passed gate, skips the faithfulness floor when no faithfulness was measured and skips the
-    latency constraint when a latency is missing.  Here each of those is named."""
-    missing = [f"safety gate '{g}' not measured" for g in SAFETY_GATES if run.get("gates", {}).get(g) is None]
+    latency constraint when a latency is missing.  Here each of those is named.
+
+    A run that DECLARES it generates no answer (``generates: False``) has no citation to
+    validate: that gate is not applicable to it and its result supports a retrieval decision
+    only (``guarded_selection`` says so).  A declared faithfulness minimum still applies."""
+    generates = run.get("generates", True)
+    missing = [f"safety gate '{g}' not measured" for g in SAFETY_GATES
+               if run.get("gates", {}).get(g) is None and (generates or g not in GENERATION_GATES)]
     if min_faithfulness is not None and run.get("faithfulness") is None:
         missing.append("faithfulness not measured (a minimum is declared)")
     if latency_constrained and not run.get("p95_latency_ms"):
@@ -111,20 +122,80 @@ def guarded_selection(runs: list[dict[str, Any]], baseline_id: str, per_query: d
         comp.pop("paired_units")
         if not comp["sufficient"]:
             missing.append(f"insufficient paired coverage: {comp['paired']}/{comp['assigned']}")
-        checks[exp_id] = {"missing_mandatory": missing, "completeness": comp, "status": "hold" if missing else "complete"}
+        checks[exp_id] = {"missing_mandatory": missing, "completeness": comp, "status": "hold" if missing else "complete",
+                          "not_applicable": ([] if run.get("generates", True) else
+                                             [f"{g}: the run generates no answer" for g in GENERATION_GATES])}
         if not missing:
             complete.append(run)
     held = sorted(e for e, c in checks.items() if c["status"] == "hold")
+    without_answers = sorted(r["experiment_id"] for r in complete if not r.get("generates", True))
+    scope = ("retrieval only: " + ", ".join(without_answers) + " generate(s) no answer, so this ranking supports "
+             "no generation or end-to-end decision" if without_answers else "retrieval and generation")
     if baseline_id in held:
-        return {"status": HOLD, "selected": None, "held": held, "evidence": checks, "selection": None,
+        return {"status": HOLD, "selected": None, "held": held, "evidence": checks, "selection": None, "scope": scope,
                 "rationale": "the baseline lacks mandatory evidence: no candidate can be compared against it"}
     selection = select_configuration(complete, baseline_id, per_query, metric, max_latency_ratio, min_faithfulness,
                                      samples, seed)
     return {"status": HOLD if held else "ranked", "selected": selection["selected"], "held": held,
-            "evidence": checks, "selection": selection,
+            "evidence": checks, "selection": selection, "scope": scope,
             "rationale": (selection["rationale"] if not held else
                           f"{len(held)} run(s) lack mandatory evidence and were not ranked; among the complete "
                           f"runs: {selection['rationale']}")}
+
+
+def guarded_suite_selection(experiment_dir: Path, suite_id: str, max_latency_ratio: float = 5.0,
+                            min_faithfulness: float | None = None, min_paired_share: float = 0.9,
+                            samples: int = 2000, seed: int = 13) -> dict[str, Any]:
+    """``guarded_selection`` on a completed VALIDATION suite, read from the same files as the
+    historical ``app.evaluation.report.run_selection``.
+
+    Differences that are made visible rather than changed: a run that did not complete is listed
+    (the historical selection leaves it out without a word), and the ASSIGNED queries are every
+    query any run of the suite recorded, including those a recipe did not apply to or that have
+    no judgments.  Nothing is written: ``selection.json`` stays the historical policy's file."""
+    from app.evaluation.datasets import read_jsonl
+
+    summary_file = Path(experiment_dir) / suite_id / "suite_summary.json"
+    if not summary_file.exists():
+        raise FileNotFoundError(f"suite '{suite_id}' has no results in {experiment_dir}")
+    suite = json.loads(summary_file.read_text(encoding="utf-8"))
+    if suite["stage"] != "validation":
+        raise ValueError("model selection must use validation results, never the held-out test set")
+    baseline_id = suite.get("baseline_experiment")
+    if not baseline_id:
+        raise ValueError("suite has no baseline_experiment")
+    runs: list[dict[str, Any]] = []
+    per_query: dict[str, dict[str, float | None]] = {}
+    assigned: set[str] = set()
+    not_completed: list[dict[str, Any]] = []
+    for run in suite.get("runs", []):
+        if run["status"] != "completed":
+            not_completed.append({"experiment_id": run.get("experiment_id"), "status": run["status"],
+                                  "error": run.get("error")})
+            continue
+        s = run["summary"]
+        path = Path(run["run_dir"]) / "per_query.jsonl"
+        rows = read_jsonl(path) if path.exists() else []
+        assigned.update(r["query_id"] for r in rows)
+        runs.append({"experiment_id": s["experiment_id"], "ndcg@10": s["metrics"].get("ndcg@10"),
+                     "p95_latency_ms": s.get("p95_latency_ms"), "gates": s.get("gates", {}),
+                     "faithfulness": s.get("faithfulness"), "recipe_id": s.get("recipe_id"),
+                     "generates": s.get("generation") is not None})
+        per_query[s["experiment_id"]] = {r["query_id"]: r["metrics"].get("ndcg@10") for r in rows
+                                         if r.get("applicable", True) and r.get("has_judgments")}
+    if baseline_id not in per_query:
+        return {"status": HOLD, "selected": None, "held": [baseline_id], "evidence": {}, "selection": None,
+                "scope": None, "suite_id": suite_id, "data_kind": suite.get("data_kind"), "runs_not_completed": not_completed,
+                "n_assigned_queries": len(assigned),
+                "rationale": "the baseline run did not complete: no candidate can be compared against it"}
+    result = guarded_selection(runs, baseline_id, per_query, sorted(assigned), "ndcg@10", max_latency_ratio,
+                               min_faithfulness, min_paired_share, samples, seed)
+    if not_completed and result["status"] != HOLD:
+        result["status"] = HOLD
+        result["rationale"] = f"{len(not_completed)} run(s) did not complete; among the complete runs: {result['rationale']}"
+    result.update(suite_id=suite_id, data_kind=suite.get("data_kind"), runs_not_completed=not_completed,
+                  n_assigned_queries=len(assigned), min_paired_share=min_paired_share)
+    return result
 
 
 # --------------------------------------------------------------------------- #

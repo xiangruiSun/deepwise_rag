@@ -32,6 +32,17 @@ jobs:
       - name: Tests (hermetic, synthetic data, CPU-only)
         working-directory: backend
         run: pytest -m "not neural"
+      - name: Evaluation protocol self-checks (metric dictionary, attribution challenge, scenarios)
+        working-directory: backend
+        env:
+          INSPECT_RAG_ARTIFACT_DIR: ${{ runner.temp }}/protocol-artifacts
+        run: |
+          # exits 3 when the metric dictionary is invalid, a challenge case no longer behaves as
+          # specified, or a scenario names an unknown fixture
+          python -m app.cli protocol check
+          # exits 3 only when a scenario fixture crashes: an unmet PROPOSED expectation is a
+          # finding for a reviewer, not a gate (the labels are unreviewed)
+          python -m app.cli protocol scenarios
 
   corpus-platform:
     runs-on: ubuntu-latest

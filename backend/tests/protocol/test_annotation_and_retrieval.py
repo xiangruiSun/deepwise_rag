@@ -21,7 +21,7 @@ def _runs() -> dict[str, dict[str, list[str]]]:
 
 
 def test_the_review_budget_is_the_deduplicated_union_not_systems_times_depth() -> None:
-    tasks, provenance, procedure = an.build_review_pool(_runs(), depth=3)
+    tasks, _provenance, procedure = an.build_review_pool(_runs(), depth=3)
     assert procedure["review_budget_tasks"] == len(tasks) == 4 + 5      # q1: c1 c2 c3 c7; q2: c4 c5 c6 c8 c9
     assert procedure["naive_budget_tasks"] == 2 * 3 * 2
     assert procedure["union_size_per_query"] == {"min": 4, "max": 5, "mean": 4.5}

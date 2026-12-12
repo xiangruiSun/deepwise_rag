@@ -200,7 +200,7 @@ def test_the_metric_dictionary_is_valid_and_covers_every_layer() -> None:
     inapplicable = {m["name"]: m["inapplicable_reason"] for m in dictionary["metrics"]
                     if m.get("applicable", True) is False}
     assert "write_success_rate" in inapplicable and "read-only" in inapplicable["write_success_rate"]
-    assert "no weighted" in open(registry.DESIGN_DIR / "metric_dictionary.yaml", encoding="utf-8").read().lower()
+    assert "no weighted" in (registry.DESIGN_DIR / "metric_dictionary.yaml").read_text(encoding="utf-8").lower()
 
 
 @pytest.mark.parametrize(("mutate", "needle"), [
@@ -236,9 +236,9 @@ def test_the_rendered_dictionary_names_inapplicable_metrics_with_their_reason() 
 
 # --------------------------------------------------------------------------- versioned cases
 def _case(case_id: str, request: str = "Compare the D-dimer of both cases", **extra: object) -> cb.Case:
-    fields: dict = dict(case_id=case_id, provenance="constructed for a test", request=request,
-                        expected_behavior="both values with their units", label_source="test",
-                        difficulty="routine", slices=("structured facts",), applicable_versions={"source": "v1"})
+    fields: dict = {"case_id": case_id, "provenance": "constructed for a test", "request": request,
+                        "expected_behavior": "both values with their units", "label_source": "test",
+                        "difficulty": "routine", "slices": ("structured facts",), "applicable_versions": {"source": "v1"}}
     fields.update(extra)
     return cb.Case(**fields)
 
@@ -444,11 +444,11 @@ def test_similar_failures_are_clustered() -> None:
 
 # --------------------------------------------------------------------------- experiment plan
 def _plan(**change: object) -> mo.ExperimentPlan:
-    fields: dict = dict(name="ab", allocation={"control": 0.5, "candidate": 0.5},
-                        primary_endpoint="verified comparison completion", minimum_useful_effect=0.05,
-                        planned_sample=200, duration="4 weeks", stopping_rules=("any scope violation",),
-                        guardrails=("scope_violations",), randomization_unit="research team",
-                        approved_for_research_study=True, task_source="synthetic")
+    fields: dict = {"name": "ab", "allocation": {"control": 0.5, "candidate": 0.5},
+                        "primary_endpoint": "verified comparison completion", "minimum_useful_effect": 0.05,
+                        "planned_sample": 200, "duration": "4 weeks", "stopping_rules": ("any scope violation",),
+                        "guardrails": ("scope_violations",), "randomization_unit": "research team",
+                        "approved_for_research_study": True, "task_source": "synthetic"}
     fields.update(change)
     return mo.ExperimentPlan(**fields)
 

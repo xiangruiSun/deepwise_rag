@@ -270,7 +270,7 @@ def test_monitoring_ran_on_evaluation_stages_and_says_so(package: dict[str, Any]
     assert review["eligible"] == patient["n_tasks"]["held_out"] and review["untracked_measures"] == []
     assert set(review["measures"]) == set(monitoring.TRACKED_MEASURES)
     for name, m in review["measures"].items():
-        if "denominator" in m and m["denominator"]:
+        if m.get("denominator"):
             assert m["value"] == pytest.approx(m["numerator"] / m["denominator"]), name
             assert m["interval_95"][0] <= m["value"] <= m["interval_95"][1]
     assert sum(c["count"] for c in patient["failure_clusters"]) == (
