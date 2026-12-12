@@ -33,7 +33,7 @@ from app.evaluation.protocol.evidence import EvidenceLevel, TaskOutcome, Track, 
 from app.evaluation.protocol.fact_tracking import ContextItemView, RequiredFact, StagePresence
 from app.evaluation.protocol.instrument import ObservedRetrievalService, TracedRequest, trace_patient_request
 from app.evaluation.protocol.trace import PATIENT_STAGES, TraceRecorder, telemetry_quality
-from app.evaluation.retrieval_metrics import evaluate_query
+from app.evaluation.retrieval_metrics import evaluate_query, mrr_at_k, success_at_k
 from app.indexing.backend import LocalSearchBackend
 from app.indexing.indexer import report_index_name
 from app.ingestion.normalization import LabConceptRegistry
@@ -421,8 +421,13 @@ def replays(ctx: AppContext, runs: list[TaskRun], policy: AccessPolicy) -> dict[
 # --------------------------------------------------------------------------- #
 # Context policies, position and distractor controls
 # --------------------------------------------------------------------------- #
+TRUNCATION_MARK = "[record truncated]"
+
+
 def _views(items: list[EvidenceItem]) -> list[ContextItemView]:
-    return [ContextItemView(i.record_id, i.case_id, i.tokens, i.text) for i in items]
+    # the evidence builder marks a record it cut to fit the budget
+    return [ContextItemView(i.record_id, i.case_id, i.tokens, i.text, truncated=i.text.rstrip().endswith(TRUNCATION_MARK))
+            for i in items]
 
 
 def _pack(items: list[EvidenceItem], budget: int) -> list[EvidenceItem]:
@@ -444,6 +449,7 @@ def context_policies(ctx: AppContext, runs: list[TaskRun], policy: AccessPolicy,
     product = gen_cfg.model_copy(update={"context_token_budget": token_budget})
     order = {"report": 0, "laboratory": 1, "diagnosis": 2, "imaging": 3}
     sums: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
+    counts: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     n_tasks = 0
     for run in runs:
         if run.traced is None or run.traced.response is None or not run.task.facts or not run.delivered_cases:
@@ -475,9 +481,17 @@ def context_policies(ctx: AppContext, runs: list[TaskRun], policy: AccessPolicy,
                 if metrics[key] is not None:
                     sums[name][key].append(float(metrics[key]))
             sums[name]["within_budget"].append(1.0 if metrics["within_budget"] else 0.0)
+            for key in ("items", "truncated_items", "truncated_items_without_caveat"):
+                counts[name][key] += int(metrics[key])
     return {"token_budget": token_budget, "n_tasks": n_tasks,
-            "policies": {name: {key: {"mean": sum(v) / len(v), "n": len(v)} for key, v in sorted(m.items())}
+            "policies": {name: {**{key: {"mean": sum(v) / len(v), "n": len(v)} for key, v in sorted(m.items())},
+                                "counts": dict(sorted(counts[name].items()))}
                          for name, m in sorted(sums.items())},
+            "not_measured_here": {
+                "conflicting_versions": "patient records carry no version; the enterprise track measures stale "
+                                        "references and concurrent updates",
+                "cutoff_violations": "every policy packs the same eligibility-filtered pool; the cutoff is verified "
+                                     "independently on the delivered bundle (data_quality.bundle_boundary)"},
             "note": "bundle-level comparison of selection policies; no answer is generated here"}
 
 
@@ -640,6 +654,9 @@ def window_measures(ctx: AppContext, tasks: list[PatientTask], runs: list[TaskRu
 # --------------------------------------------------------------------------- #
 # Retrieval diagnosis
 # --------------------------------------------------------------------------- #
+RERANK_DEPTHS = (20, 40, 80)
+
+
 def recipe_variants(ctx: AppContext) -> dict[str, tuple[RetrievalRecipe | None, str | None]]:
     """The comparison matrix that runs offline.  ``(recipe, None)`` is runnable;
     ``(None, reason)`` is a cell of the design's matrix that was NOT executed here."""
@@ -664,7 +681,9 @@ def recipe_variants(ctx: AppContext) -> dict[str, tuple[RetrievalRecipe | None, 
             "recipe_id": "hybrid_rrf_rule_expansion",
             "query_enhancement": hybrid.query_enhancement.model_copy(update={"method": "rule_expansion"})}), None),
     }
-    for depth in (10, 40):
+    # the design's depths 20, 40 and 80 on the same first-stage candidates; the reranker that runs
+    # offline is the lexical-overlap stand-in, NOT a cross-encoder (that cell is not executed)
+    for depth in RERANK_DEPTHS:
         out[f"hybrid_rrf_rerank_lexical_d{depth}"] = (hybrid.model_copy(update={
             "recipe_id": f"hybrid_rrf_rerank_lexical_d{depth}",
             "reranker": lexical.model_copy(update={"depth": depth})}), None)
@@ -731,8 +750,19 @@ def retrieval_matrix(ctx: AppContext, tasks: list[PatientTask], registry: Regist
             if summary["judged_pool_recall"] is not None:
                 patient_recall.append(summary["judged_pool_recall"])
         latencies.sort()
+        # binary measures at grade >= 2; precision divides by K slots, so the returned count is shown beside it
+        mrr = [v for r, q in per_query.values() if q and (v := mrr_at_k(retrieval_diagnosis.distinct(r), q, 10)) is not None]
+        success = [v for r, q in per_query.values()
+                   if q and (v := success_at_k(retrieval_diagnosis.distinct(r), q, k)) is not None]
         cells[name] = {
             "status": "executed", "n_queries": len(per_query), "errors": errors,
+            f"precision@{k}": {"mean": sum(p["precision_at_k"] for p in pools) / len(pools) if pools else None,
+                               "n": len(pools), "slots": k},
+            f"returned@{k}": {"mean": sum(p["returned"] for p in pools) / len(pools) if pools else None,
+                              "n": len(pools), "queries_returning_fewer_than_k": sum(1 for p in pools if p["returned"] < k)},
+            "mrr@10": {"mean": sum(mrr) / len(mrr) if mrr else None, "n": len(mrr)},
+            f"success@{k}": {"mean": sum(success) / len(success) if success else None, "n": len(success),
+                             "queries_with_a_hit": int(sum(success))},
             f"ndcg@{k}_zero_gain": policy_report[f"ndcg@{k}_zero_gain"],
             f"ndcg@{k}_condensed": policy_report[f"ndcg@{k}_condensed"],
             f"judged_coverage@{k}": policy_report[f"judged_coverage@{k}"],

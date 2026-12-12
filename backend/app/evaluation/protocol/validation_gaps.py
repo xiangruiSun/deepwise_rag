@@ -56,7 +56,7 @@ def otel_export_check(recorder: TraceRecorder, raw_values: list[str] | None = No
     tracer, exporter = made
     emitted = export_to_otel(recorder.spans, tracer)
     exported = exporter.get_finished_spans()
-    raw = {r for r in recorder.store._raw.values() if len(r) >= 6} | set(raw_values or [])
+    raw = {r for r in recorder.store.raw_identifiers() if len(r) >= 6} | set(raw_values or [])
     leaks = 0
     haystack_size = 0
     for span in exported:

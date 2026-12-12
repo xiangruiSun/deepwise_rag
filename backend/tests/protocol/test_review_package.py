@@ -15,6 +15,7 @@ from app.evaluation.protocol import monitoring
 from app.evaluation.protocol import patient_study as ps
 from app.evaluation.protocol import review_package as rp
 from app.evaluation.protocol.evidence import EvidenceLevel
+from app.evaluation.protocol.trace import raw_identifier_occurrences
 
 EXPECTED_FILES = {
     "results.json", "report.md", "scorecard_patient.md", "scorecard_enterprise.md", "evidence_loss.md",
@@ -79,7 +80,8 @@ def test_everything_that_needs_people_models_or_restricted_data_is_not_executed(
     items = " | ".join(r["item"] for r in package["results"]["not_executed"])
     for needle in ("INSPECT", "Clinician relevance labels", "PMC-Patients", "Neural dense retrieval", "HNSW",
                    "LLM generator", "Semantic (LLM) judge", "Locust", "A/B experiment", "Pairwise reviews",
-                   "signed decision memos"):
+                   "signed decision memos", "Pre-report task", "Elasticsearch rank-evaluation", "Ragas",
+                   "Source age"):
         assert needle in items, needle
     assert all(r["reason"] for r in package["results"]["not_executed"])
     protocol = _text(package, "annotation_protocol.md")
@@ -162,6 +164,8 @@ def test_retrieval_cells_that_need_models_or_elasticsearch_are_not_executed(pack
                  "llm_query_rewrite", "hyde", "approximate_knn", "image_representation"):
         assert cells[name]["status"] == "not_executed" and cells[name]["reason"]
         assert not any(k.startswith("ndcg") for k in cells[name])      # no number for something that did not run
+    assert {f"hybrid_rrf_rerank_lexical_d{d}" for d in (20, 40, 80)} <= {
+        n for n, c in cells.items() if c["status"] == "executed"}          # the design's three depths
     for name in ("bm25", "dense_hashing", "hybrid_rrf"):
         cell = cells[name]
         assert cell["status"] == "executed" and cell["n_queries"] == package["results"]["patient"]["n_tasks"]["validation"]
@@ -241,6 +245,46 @@ def test_traces_are_complete_private_and_a_removed_event_is_detected(package: di
         spans = (package["out"] / "traces" / f"{track}_traces.jsonl").read_text(encoding="utf-8")
         assert tokens and not any(raw in spans for raw in set(tokens.values()))
         assert any(token in spans for token in tokens)
+
+
+def test_no_record_identifier_of_either_registry_is_in_any_package_file(package: dict[str, Any]) -> None:
+    privacy = package["results"]["export_privacy"]
+    assert privacy["verified_before_write"] is True and privacy["raw_identifiers_known"] > 1000
+    assert privacy["identifiers_too_short_to_match"] == 0
+    assert privacy["replaced_by_tokens_in_results"] > 0                 # e.g. examples of the data-quality gate
+    restricted = package["work"] / "restricted"
+    raw: set[str] = set()
+    for name in ("patient_evidence_tokens.json", "enterprise_evidence_tokens.json", "package_tokens.json"):
+        raw |= set(json.loads((restricted / name).read_text(encoding="utf-8"))["tokens"].values())
+    assert len(raw) > 500
+    files = {p.name: p.read_text(encoding="utf-8") for p in package["out"].iterdir() if p.is_file()}
+    assert raw_identifier_occurrences(files, raw) == {}
+    spans = {p.name: p.read_text(encoding="utf-8") for p in (package["out"] / "traces").glob("*.jsonl")}
+    assert len(spans) == 2 and raw_identifier_occurrences(spans, raw) == {}
+    # the examples are still there, as tokens a reviewer can resolve inside the restricted directory
+    examples = package["results"]["patient"]["data_quality"]["near_duplicates_across_splits"]["examples"]
+    assert examples and all(row["a"].startswith("record:") and row["b"].startswith("record:") for row in examples)
+    row = next(r for r in package["results"]["release_checklist"]["rows"] if r["check"] == "privacy")
+    otel = [package["results"][t]["validation_gaps"]["otel_export"].get("status") for t in ("patient", "enterprise")]
+    assert row["status"] == ("not_measured" if "not_executed" in otel else "passed")
+
+
+def test_binary_retrieval_measures_stand_beside_their_counts(package: dict[str, Any]) -> None:
+    cells = package["results"]["patient"]["retrieval_matrix"]["cells"]
+    for name, cell in cells.items():
+        if cell["status"] != "executed":
+            continue
+        judged = cell["n_queries"] - len(cell["queries_without_judgments"])
+        assert cell["precision@10"]["n"] == cell["returned@10"]["n"] == judged, name
+        assert cell["precision@10"]["slots"] == 10 and 0.0 <= cell["precision@10"]["mean"] <= 1.0
+        assert cell["returned@10"]["mean"] <= 10 and cell["mrr@10"]["n"] == cell["success@10"]["n"] <= judged
+        assert cell["success@10"]["mean"] == pytest.approx(cell["success@10"]["queries_with_a_hit"] / cell["success@10"]["n"])
+        assert cell["mrr@10"]["mean"] <= cell["success@10"]["mean"] + 1e-9
+    policies = package["results"]["patient"]["context_policies"]
+    assert set(policies["not_measured_here"]) == {"conflicting_versions", "cutoff_violations"}
+    for name, policy in policies["policies"].items():
+        counts = policy["counts"]
+        assert 0 <= counts["truncated_items_without_caveat"] <= counts["truncated_items"] <= counts["items"], name
 
 
 def test_the_36_scenarios_ran_as_specifications_not_as_gold(package: dict[str, Any]) -> None:

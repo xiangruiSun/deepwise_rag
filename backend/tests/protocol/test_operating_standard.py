@@ -6,6 +6,7 @@ production traffic, and nothing here stands in for it."""
 from __future__ import annotations
 
 import copy
+import json
 
 import pytest
 
@@ -114,9 +115,63 @@ def test_spans_carry_tokens_never_raw_identifiers() -> None:
     exported = " ".join(str(s.as_dict()) for s in recorder.spans)
     assert not any(r in exported for r in raw)
     token = recorder.spans[1].evidence_refs[0]
-    assert recorder.store.resolve(token) == "case_0_a" and recorder.store.resolve("case:0000") is None
+    assert recorder.store.resolve(token) is None                      # nobody is authorized by default
+    assert "case_0_a" in recorder.store.raw_identifiers()
     other_salt = tr.RestrictedEvidenceStore(salt="other").token("case", "case_0_a")
     assert other_salt != token                                        # tokens are not portable across stores
+
+
+def test_every_evidence_lookup_is_authorized_and_audited() -> None:
+    store = tr.RestrictedEvidenceStore(salt="s", authorized={"reviewer-1"})
+    token = store.token("case", "case_0_a")
+    assert store.resolve(token) is None                               # no principal
+    assert store.resolve(token, "intern", purpose="curiosity") is None
+    assert store.resolve(token, "reviewer-1", purpose="first-loss review") == "case_0_a"
+    assert store.resolve("case:0000000000000000", "reviewer-1") is None
+    assert [(e["principal"], e["granted"], e["found"]) for e in store.access_log] == [
+        (None, False, False), ("intern", False, False), ("reviewer-1", True, True), ("reviewer-1", True, False)]
+    assert store.access_log[2]["purpose"] == "first-loss review"
+    assert "case_0_a" not in json.dumps(store.access_log)            # the log holds tokens, never raw identifiers
+
+
+def test_a_deleted_record_disappears_from_the_mapping_and_from_derived_spans() -> None:
+    recorder = _recorder()
+    recorder.store.authorized = frozenset({"reviewer-1"})
+    token = recorder.spans[1].evidence_refs[0]
+    carrying = sum(1 for s in recorder.spans for ref in s.evidence_refs if ref == token)
+    assert carrying >= 1 and recorder.store.resolve(token, "reviewer-1") == "case_0_a"
+    gone = recorder.store.forget("case_0_a")
+    assert gone == [token] and recorder.store.forget("case_0_a") == []
+    assert recorder.store.resolve(token, "reviewer-1") is None        # authorized, and still nothing to resolve
+    purged, removed = tr.purge_evidence(recorder.spans, gone)
+    assert removed == carrying and not any(token in s.evidence_refs for s in purged)
+    assert sum(len(s.evidence_refs) for s in purged) == sum(len(s.evidence_refs) for s in recorder.spans) - removed
+    assert any(token in s.evidence_refs for s in recorder.spans)      # the input is not modified
+
+
+def test_identifiers_are_tokenized_before_export_and_a_leftover_refuses_the_write() -> None:
+    from app.evaluation.protocol.report import refuse_identifiers
+
+    raw = {"imp_00045", "doc_0123456789abcdef", "case_ab12cd34", "abc"}
+    store = tr.RestrictedEvidenceStore(salt="s", authorized={"reviewer-1"})
+    results = {"examples": [{"a": "imp_00045", "b": "report imp_00045 repeats imp_00045."}],
+               "chunk": "doc_0123456789abcdef-00003", "by_case": {"case_ab12cd34": 2},
+               "prose": "an abc of imports and doc_0123456789abcdefg", "n": 3, "nested": ("case_ab12cd34", None)}
+    clean, replaced = tr.tokenize_identifiers(results, raw, store)
+    assert replaced == 6
+    text = json.dumps(clean)
+    assert not any(r in text.replace("doc_0123456789abcdefg", "") for r in raw if len(r) >= 6)
+    assert "an abc of imports and doc_0123456789abcdefg" in text      # short strings and longer words are left alone
+    assert clean["chunk"].endswith("-00003") and clean["chunk"].startswith("record:")
+    assert clean["n"] == 3 and clean["nested"][1] is None
+    token = clean["examples"][0]["a"]
+    assert store.resolve(token, "reviewer-1") == "imp_00045"          # resolvable inside the restricted environment
+    assert tr.raw_identifier_occurrences({"results.json": text}, raw) == {}
+    refuse_identifiers({"results.json": text, "report.md": "nothing here"}, raw)      # does not raise
+    # a planted leftover: the write is refused and the message does not repeat the identifier
+    with pytest.raises(RuntimeError, match=r"report\.md \(2\)") as refused:
+        refuse_identifiers({"results.json": text, "report.md": "see imp_00045 and doc_0123456789abcdef-00001"}, raw)
+    assert "imp_00045" not in str(refused.value) and "results.json" not in str(refused.value)
 
 
 def test_jsonl_round_trip_keeps_the_spans(tmp_path) -> None:

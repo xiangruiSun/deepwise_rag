@@ -74,12 +74,16 @@ def evidence_loss_md(results: dict[str, Any]) -> str:
         f"- The \"reviewer\" in these replays is a stand-in: {replays['reviewer']}.", "",
         f"### Context policies at an equal budget ({p['context_policies']['token_budget']} tokens, "
         f"{p['context_policies']['n_tasks']} tasks)", "",
-        table(["Policy", "Fact recall", "Evidence precision", "Redundant token share", "Tokens used",
-               "Within budget"],
+        table(["Policy", "Fact recall", "Evidence precision", "Redundant token share", "Source diversity (cases)",
+               "Tokens used", "Within budget", "Truncated items / items", "Truncated without a kept caveat"],
               [[name, f(m["fact_recall"]["mean"]), f(m["evidence_precision"]["mean"]),
-                f(m["redundant_token_share"]["mean"]), f(m["tokens"]["mean"], 1), f(m["within_budget"]["mean"], 2)]
+                f(m["redundant_token_share"]["mean"]), f(m["source_diversity"]["mean"], 1), f(m["tokens"]["mean"], 1),
+                f(m["within_budget"]["mean"], 2), f"{m['counts']['truncated_items']} / {m['counts']['items']}",
+                m["counts"]["truncated_items_without_caveat"]]
                for name, m in p["context_policies"]["policies"].items()]), "",
-        "Bundle-level comparison only: no answer is generated for the alternative policies.", "",
+        "Means are over the tasks compared. Bundle-level comparison only: no answer is generated for the "
+        "alternative policies. Not measured here: "
+        + "; ".join(f"{k} ({v})" for k, v in p["context_policies"]["not_measured_here"].items()) + ".", "",
         "### Position and distractor controls", "",
         f"Generator under test: `{p['position_and_distractors']['generator']}` "
         f"({p['position_and_distractors']['note']}).", "",
@@ -242,7 +246,10 @@ def checklist(results: dict[str, Any]) -> dict[str, Any]:
     p, e, sc = results["patient"], results["enterprise"], results["scenarios"]
     critical = sum(p["decision_inputs"]["critical_errors"].values()) + sum(
         e["decision_inputs"]["critical_errors"].values())
-    private = p["validation_gaps"]["otel_export"].get("private") and e["validation_gaps"]["otel_export"].get("private")
+    exports = [p["validation_gaps"]["otel_export"].get("private"), e["validation_gaps"]["otel_export"].get("private"),
+               (results.get("export_privacy") or {}).get("verified_before_write")]
+    # a leak found by any check fails; a check that could not run leaves the measure unmeasured
+    private: bool | None = False if any(x is False for x in exports) else None if any(x is None for x in exports) else True
     paired = p["decision_inputs"]["completeness"]["sufficient"] and e["decision_inputs"]["completeness"]["sufficient"]
     slices_ok = not (p["decision_inputs"]["slices"]["protected_slices_failing"]
                      or p["decision_inputs"]["slices"]["protected_slices_sparse"]
@@ -254,7 +261,7 @@ def checklist(results: dict[str, Any]) -> dict[str, Any]:
         "contracts": not results["metric_dictionary_problems"], "regressions": regressions, "full_benchmark": None,
         "reproducibility": (None if any(m["working_tree"].startswith("unknown") for m in manifests) else
                             all(not m["missing_versions"] and m["working_tree"] == "clean" for m in manifests)),
-        "sample_adequacy": bool(paired and slices_ok), "privacy": bool(private),
+        "sample_adequacy": bool(paired and slices_ok), "privacy": private,
         "critical_failures": critical == 0, "protected_slices": slices_ok, "performance_budgets": None,
         "rollback_readiness": None, "monitoring_plan": None, "owner_signature": None,
     }
@@ -265,7 +272,10 @@ def checklist(results: dict[str, Any]) -> dict[str, Any]:
         "reproducibility": "every version field of both run manifests is filled and the commit names the code that "
                            f"ran (working tree: {p['manifest']['working_tree']})",
         "sample_adequacy": "paired coverage and protected-slice sizes, both tracks",
-        "privacy": "exported spans were scanned for raw identifiers",
+        "privacy": "every file of this package was scanned for record identifiers before it was written; span "
+                   "export through the OpenTelemetry SDK: "
+                   + ("scanned" if exports[0] is not None and exports[1] is not None
+                      else "NOT EXECUTED (the optional SDK is not installed), so this check is not measured"),
         "critical_failures": f"{critical} confirmed critical errors in the benchmark runs; open scenario findings "
                              "are listed in the memos",
         "protected_slices": "every query category is treated as protected; sparse slices cannot pass",
@@ -389,6 +399,16 @@ def main_report(results: dict[str, Any], cards: dict[str, Scorecard], check: dic
                 f"{c.get('n_scored_queries')} / {c.get('n_queries')}"] if c["status"] == "executed"
                else [name, f"NOT EXECUTED: {c['reason']}", "", "", "", "", "", "", "", ""]
                for name, c in matrix["cells"].items()]), "",
+        "Binary measures at grade >= 2 (mean over the queries that have judgments; precision divides by the 10 "
+        "slots also when fewer cases were returned, so the returned count stands beside it):", "",
+        table(["Cell", "Precision@10", "Returned in top 10 (mean; queries returning fewer than 10)", "MRR@10",
+               "Success@10 (queries with a hit / queries)"],
+              [[name, f"{f(c['precision@10']['mean'])} (n = {c['precision@10']['n']})",
+                f"{f(c['returned@10']['mean'], 1)}; {c['returned@10']['queries_returning_fewer_than_k']} of "
+                f"{c['returned@10']['n']}",
+                f"{f(c['mrr@10']['mean'])} (n = {c['mrr@10']['n']})",
+                f"{f(c['success@10']['mean'])} ({c['success@10']['queries_with_a_hit']} / {c['success@10']['n']})"]
+               for name, c in matrix["cells"].items() if c["status"] == "executed"]), "",
         f"- Metric cross-check: internal reference implementation "
         f"{matrix['cells']['hybrid_rrf']['cross_check']['n_comparisons']} comparisons, consistent: "
         f"{f(matrix['cells']['hybrid_rrf']['cross_check']['consistent'])}; ir-measures: "
@@ -591,6 +611,10 @@ def main_report(results: dict[str, Any], cards: dict[str, Scorecard], check: dic
             ["Platform's own span code against an in-memory exporter", "not applicable",
              _status(gaps_e["platform_otel"], ("exported_spans", "stages_without_span",
                                                "query_text_in_span_attributes"))],
+            ["Package export: record identifiers known / replaced by tokens in results / left in any file",
+             f"{results['export_privacy']['raw_identifiers_known']} / "
+             f"{results['export_privacy']['replaced_by_tokens_in_results']} / 0 (a file with one is not written)",
+             "same check, both registries"],
             ["One deliberately removed event", _status(gaps_p["missing_event"], ("removed", "detected")),
              _status(gaps_e["missing_event"], ("removed", "detected"))],
             ["MLflow: runner logging and reconstruction of one failed comparison",
@@ -750,8 +774,22 @@ def _status(report: dict[str, Any], keys: tuple[str, ...]) -> str:
 # --------------------------------------------------------------------------- #
 # Writing
 # --------------------------------------------------------------------------- #
+def refuse_identifiers(files: dict[str, str], raw_identifiers: set[str]) -> None:
+    """Aggregate-only export: raise (and so write nothing) when a rendered file still contains a
+    record identifier.  The message names files and counts, never the identifiers."""
+    from app.evaluation.protocol.trace import raw_identifier_occurrences
+
+    leaking = raw_identifier_occurrences(files, raw_identifiers) if raw_identifiers else {}
+    if leaking:
+        raise RuntimeError("export refused: record identifiers remain in "
+                           + ", ".join(f"{name} ({n})" for name, n in sorted(leaking.items())))
+
+
 def write_package(out: Path, results: dict[str, Any], cards: dict[str, Scorecard],
-                  decisions: dict[str, tuple[decision.DecisionEvidence, decision.Decision]]) -> list[Path]:
+                  decisions: dict[str, tuple[decision.DecisionEvidence, decision.Decision]],
+                  raw_identifiers: set[str] | None = None) -> list[Path]:
+    """Render and write the package.  With ``raw_identifiers`` every rendered file is scanned
+    first and NOTHING is written when one of them occurs (aggregate-only export)."""
     from app.evaluation.protocol.review_package import dumps
 
     results = json.loads(dumps(results))  # one JSON-clean view for rendering and for the file
@@ -787,6 +825,7 @@ def write_package(out: Path, results: dict[str, Any], cards: dict[str, Scorecard
             examples.append(f"task `{failed['task_id']}`, trace `{failed['trace_id']}`: reference case lost between "
                             f"`{failed['first_loss']['last_present']}` and `{failed['first_loss']['first_absent']}`")
         files[f"decision_memo_{track}.md"] = decision.render_memo(evidence, verdict, examples)
+    refuse_identifiers(files, raw_identifiers or set())
     written = []
     for name, text in files.items():
         path = out / name

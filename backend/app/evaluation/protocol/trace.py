@@ -15,13 +15,14 @@ from __future__ import annotations
 import hashlib
 import json
 import platform
+import re
 import subprocess
 import time
 import uuid
 from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -79,10 +80,16 @@ VERSION_FIELDS = ("model", "prompt", "retriever", "corpus", "tool_contract", "da
 
 class RestrictedEvidenceStore:
     """Token -> raw identifier.  Tokens go into spans; the mapping never leaves the research
-    environment (it is written under the scope-restricted artifact directory only)."""
+    environment (it is written under the scope-restricted artifact directory only).
 
-    def __init__(self, salt: str | None = None) -> None:
+    Data controls of the design: a lookup needs an AUTHORIZED principal and every attempt is
+    audited (granted or not); ``forget`` propagates the deletion of a record to the mapping, so
+    derived review material that still carries the token can no longer be resolved."""
+
+    def __init__(self, salt: str | None = None, authorized: frozenset[str] | set[str] | None = None) -> None:
         self.salt = salt or uuid.uuid4().hex
+        self.authorized = frozenset(authorized or ())
+        self.access_log: list[dict[str, Any]] = []
         self._raw: dict[str, str] = {}
 
     def token(self, kind: str, raw_id: str) -> str:
@@ -94,8 +101,28 @@ class RestrictedEvidenceStore:
     def tokens(self, kind: str, raw_ids: list[str]) -> list[str]:
         return [self.token(kind, r) for r in raw_ids]
 
-    def resolve(self, token: str) -> str | None:
-        return self._raw.get(token)
+    def resolve(self, token: str, principal: str | None = None, purpose: str = "") -> str | None:
+        """The raw identifier behind ``token`` for an authorized principal, else ``None``.
+        Authorization is checked on EACH lookup and each attempt is written to the access log
+        (which holds the token, never the raw identifier)."""
+        granted = principal is not None and principal in self.authorized
+        found = granted and token in self._raw
+        self.access_log.append({"at": time.time(), "principal": principal, "token": token, "purpose": purpose,
+                                "granted": granted, "found": found})
+        return self._raw[token] if found else None
+
+    def forget(self, raw_id: str) -> list[str]:
+        """Deletion propagation: drop every token of a deleted record.  Returns the tokens that
+        no longer resolve, so that spans and review items carrying them can be purged
+        (``purge_evidence``)."""
+        gone = sorted(t for t, raw in self._raw.items() if raw == raw_id)
+        for token in gone:
+            del self._raw[token]
+        return gone
+
+    def raw_identifiers(self) -> set[str]:
+        """For privacy scans inside the restricted environment only."""
+        return set(self._raw.values())
 
     def write(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -452,6 +479,85 @@ def first_loss(spans: list[Span], token: str, stages: tuple[tuple[str, bool], ..
     if last_present is None:
         return {"token": token, "last_present": None, "first_absent": carrying[0].operation if carrying else None}
     return {"token": token, "last_present": last_present, "first_absent": None}
+
+
+def purge_evidence(spans: list[Span], tokens: set[str] | list[str]) -> tuple[list[Span], int]:
+    """Copies of ``spans`` without the evidence references in ``tokens`` (a deleted record must
+    disappear from derived review material too) and the number of references removed."""
+    gone = set(tokens)
+    removed = 0
+    out: list[Span] = []
+    for span in spans:
+        kept = [ref for ref in span.evidence_refs if ref not in gone]
+        removed += len(span.evidence_refs) - len(kept)
+        out.append(replace(span, evidence_refs=kept, attributes=dict(span.attributes)))
+    return out, removed
+
+
+_WORD = re.compile(r"[A-Za-z0-9_\-]+")
+_PART = re.compile(r"[A-Za-z0-9_]+")
+MIN_IDENTIFIER_LENGTH = 6  # shorter strings are not treated as identifiers (they would match ordinary words)
+
+
+def _identifier_set(raw_identifiers: set[str]) -> set[str]:
+    return {r for r in raw_identifiers if len(r) >= MIN_IDENTIFIER_LENGTH}
+
+
+def _swap_identifiers(text: str, raw: set[str], swap: Any) -> str:
+    """Apply ``swap`` to every raw identifier in ``text``: whole hyphenated words first, then
+    their hyphen-separated parts (a chunk id is a document id plus ``-00001``)."""
+
+    def word(match: re.Match[str]) -> str:
+        whole = match.group(0)
+        if whole in raw:
+            return str(swap(whole))
+        return _PART.sub(lambda m: str(swap(m.group(0))) if m.group(0) in raw else m.group(0), whole)
+
+    return _WORD.sub(word, text)
+
+
+def tokenize_identifiers(value: Any, raw_identifiers: set[str], store: RestrictedEvidenceStore,
+                         kind: str = "record") -> tuple[Any, int]:
+    """A copy of a JSON-like ``value`` in which every raw identifier (in a string value or a
+    key) is replaced by its opaque token, and the number of replacements.  Used on everything
+    that is exported from the restricted environment."""
+    raw = _identifier_set(raw_identifiers)
+    count = 0
+
+    def swap(identifier: str) -> str:
+        nonlocal count
+        count += 1
+        return store.token(kind, identifier)
+
+    def walk(node: Any) -> Any:
+        if isinstance(node, dict):
+            return {(_swap_identifiers(k, raw, swap) if isinstance(k, str) else k): walk(v) for k, v in node.items()}
+        if isinstance(node, (list, tuple)):
+            return [walk(v) for v in node]
+        if isinstance(node, str):
+            return _swap_identifiers(node, raw, swap)
+        return node
+
+    return walk(value), count
+
+
+def raw_identifier_occurrences(texts: dict[str, str], raw_identifiers: set[str]) -> dict[str, int]:
+    """``{file name: occurrences}`` of raw identifiers in rendered export files; only files with
+    at least one occurrence are listed."""
+    raw = _identifier_set(raw_identifiers)
+    hits: list[str] = []
+
+    def note(identifier: str) -> str:
+        hits.append(identifier)
+        return identifier
+
+    out: dict[str, int] = {}
+    for name, body in texts.items():
+        hits.clear()
+        _swap_identifiers(body, raw, note)
+        if hits:
+            out[name] = len(hits)
+    return out
 
 
 # --------------------------------------------------------------------------- #

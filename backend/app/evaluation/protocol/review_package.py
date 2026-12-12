@@ -54,13 +54,16 @@ from app.evaluation.protocol.evidence import (
 )
 from app.evaluation.protocol.trace import (
     ENTERPRISE_STAGES,
+    MIN_IDENTIFIER_LENGTH,
     PATIENT_STAGES,
+    RestrictedEvidenceStore,
     TraceRecorder,
     build_manifest,
     collect,
     first_loss,
     operations_summary,
     telemetry_quality,
+    tokenize_identifiers,
 )
 
 FAB, SYN = EvidenceLevel.FABRICATED, EvidenceLevel.SYNTHETIC_ENTERPRISE
@@ -91,6 +94,17 @@ NOT_EXECUTED: tuple[tuple[str, str, str], ...] = (
      "statements exist, and a naive lexical judge is calibrated as a negative control"),
     ("Conflicting modalities disclosed (scenario 15)", "patient",
      "the pipeline has no conflict statement to test and the expected wording needs a reviewer"),
+    ("Pre-report task (impression hidden)", "patient",
+     "it needs its own benchmark; this protocol evaluates the retrospective report-available task only, and no "
+     "pre-report query set or label exists"),
+    ("Elasticsearch rank-evaluation API for search-stage comparisons", "both",
+     "needs a running Elasticsearch; the search stage ran on the in-process exact backend and is cross-checked "
+     "against a reference implementation and ir-measures instead"),
+    ("Ragas faithfulness as a secondary semantic check", "both",
+     "needs a language model and approved inputs; the statement-level audit here is deterministic"),
+    ("Source age of delivered evidence", "both",
+     "not implemented: timestamps of fabricated and synthetic records are invented, so an age distribution would "
+     "describe the generator; stale versions and cutoff violations are measured instead"),
     ("Mixed-workload load test (Locust) and write-path latency", "enterprise",
      "needs a running API with Elasticsearch, PostgreSQL and Redis; `loadtest/locustfile_mixed.py` "
      "(`make loadtest-mixed`) is provided and NOT run - only its request bodies are checked against the "
@@ -268,6 +282,11 @@ def patient_track(workdir: Path, protocol: dict[str, Any], out: Path, quick: boo
     result["validation_gaps"] = gaps
     result["_ctx"] = ctx
     result["_recorder"] = recorder
+    # every record identifier of the fabricated registry: none may appear in an exported file
+    result["_raw_identifiers"] = (
+        set(reg.cases) | {c.patient_id for c in reg.cases.values()} | set(reg.report_text)
+        | {r for ids in reg.reports.values() for r in ids} | {s for ids in reg.studies.values() for s in ids}
+        | {lab.event_id for labs in reg.labs.values() for lab in labs} | recorder.store.raw_identifiers())
 
     # ---- scorecard -----------------------------------------------------------------------
     card = Scorecard(Track.PATIENT, "Patient track scorecard — fabricated patient fixtures")
@@ -524,6 +543,13 @@ def enterprise_track(workdir: Path, protocol: dict[str, Any], out: Path, quick: 
         source_snapshot=str(queries[0]["dataset_version"]), index_versions={"active": info["index"]},
         seeds={"corpus": c["seed"], "bootstrap": dec["bootstrap_seed"]},
         notes="synthetic corpus generated in a temporary directory")
+    # every document identifier of the synthetic registry: none may appear in an exported file
+    from app.db.models import CorpusDocument
+
+    with runtime.session_factory() as session:
+        registry_ids = {str(value) for row in session.query(CorpusDocument.document_id, CorpusDocument.source_record_id)
+                        for value in row if value}
+    result["_raw_identifiers"] = registry_ids | set(documents) | recorder.store.raw_identifiers()
     result["seconds"] = round(time.perf_counter() - started, 1)
     return result
 
@@ -669,7 +695,9 @@ def monitoring_checks(dev_events: list[dict[str, Any]], test_events: list[dict[s
         "drift_dimensions_not_measured": {
             "modality_availability, source_revision, unit_mix": "identical by construction: both stages query one "
                                                                 "frozen fabricated cohort",
-            "latency, retries, cost, missing_traces": "single in-process requests; no time series exists"},
+            "latency, retries, cost, missing_traces": "single in-process requests; no time series exists",
+            "seasonality, baseline variance, policy changes": "need a series of windows under a dated policy "
+                                                             "history; exactly two stages of one run exist"},
         "failure_rate_within_slices": monitoring.within_slice_deltas(by_slice(dev_events), by_slice(test_events)),
         "experiment_plan": experiment_plan_status(cfg.get("experiment_plan") or {}),
         "note": "evaluation stages stand in for time windows; no production traffic exists",
@@ -820,8 +848,23 @@ def build_review_package(output_dir: Path, workdir: Path | None = None, quick: b
                       "storage_bytes": "span files written by this run",
                       "confirmed_defects": f"0 independently confirmed; {open_findings} open scenario findings await "
                                            "a reviewer and are not counted as confirmed"}}
+        # export guard: tokenize every record identifier, then refuse to write a file that still has one
+        raw_identifiers = patient.pop("_raw_identifiers") | company.pop("_raw_identifiers")
+        export_store = RestrictedEvidenceStore()
+        results, replaced = tokenize_identifiers(json.loads(dumps(results)), raw_identifiers, export_store)
+        export_store.write(work / "restricted" / "package_tokens.json")
+        results["export_privacy"] = {
+            "raw_identifiers_known": len(raw_identifiers),
+            "identifiers_too_short_to_match": sum(1 for r in raw_identifiers if len(r) < MIN_IDENTIFIER_LENGTH),
+            "replaced_by_tokens_in_results": replaced,
+            "verified_before_write": True,
+            "rule": "every package file is scanned for the record identifiers of both registries before anything "
+                    "is written; one occurrence aborts the write.  The token-to-record mapping stays in the "
+                    "restricted work directory (restricted/package_tokens.json).",
+        }
         write_package(output_dir, results, cards, {"patient": (evidence, patient_decision),
-                                                   "enterprise": (company_evidence, company_decision)})
+                                                   "enterprise": (company_evidence, company_decision)},
+                      raw_identifiers=raw_identifiers)
     return results
 
 
